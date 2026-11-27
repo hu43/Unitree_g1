@@ -7,6 +7,9 @@
 2. **`g1_mcp/`**：小野AI 语音 MCP 工具（8 个），让小野能语音播放 8 个带 BGM 的
    训练策略、停止、限时移动。
 
+3. **`nav_tour/`**：导航与「展览与巡逻」路径优化（Livox 避障链路修复、scan 风格导览状态机
+   暂停/继续/跳过/循环、重录定点、MPC 指令超时看门狗、Web 端导览控制与进度）。
+
 另外附带 **`patches/`**：让语音真正能触发策略的控制器改动（新增 `rt/g1mcp/cmd`
 指令主题），以及 BGM 前奏/丢帧修复。所有改动都是**只增不改**，原有实体遥控器逻辑未动。
 
@@ -35,6 +38,13 @@
 │   ├── measure_audio.py / trim_bgm.py
 │   ├── g1_mcp.env.example
 │   └── README.md             # 详细部署、验证、回滚
+├── nav_tour/                 # 导航 + 展览与巡逻优化（见 nav_tour/README.md）
+│   ├── high_level/           # exhibition_tour_runner.py、g1_control_mpc_stable_fast.py
+│   ├── config/               # costmap / TEB / move_base 参数
+│   ├── launch/               # navigation / move_base / livox_scan
+│   ├── docs/VERIFICATION_REPORT.md
+│   ├── deploy_nav_tour.sh
+│   └── rollback_nav_tour.sh
 ├── patches/                  # 控制器与 BGM 补丁
 │   ├── g1_ctrl/              # 新增 rt/g1mcp/cmd 指令主题
 │   ├── g1_joystick/          # music_helper / config / run.sh

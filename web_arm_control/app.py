@@ -9,6 +9,7 @@ import math
 import subprocess
 import threading
 import logging
+import signal
 
 # ===== 修复：禁用 apport 错误报告（它尝试 import apt 会触发段错误）=====
 # systemd 环境下 Python 异常时会调用 sys.excepthook → apport → apt → SEGV
@@ -27,6 +28,7 @@ from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscri
 from unitree_sdk2py.g1.arm.g1_arm_action_client import G1ArmActionClient, action_map
 from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import BmsState_
+from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
 from unitree_sdk2py.idl.unitree_go.msg.dds_ import SportModeState_, WirelessController_
 from unitree_sdk2py.core.channel import ChannelPublisher
 
@@ -134,10 +136,28 @@ GESTURE_CONTROL_SCRIPT = '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/h
 # 展览导航相关全局变量
 exhibition_running = False
 exhibition_process = None
+exhibition_mode = None  # 'runner'（路径执行器）| 'legacy'（multi_nav_hys 一键展览）
 
 # 展览路径编辑相关全局变量
 current_editing_path = []  # 当前正在编辑的路径点列表
 EXHIBITION_PATH_DIR = '/home/unitree/tang/exhibition_paths'  # 路径保存目录
+current_editing_path_name = None
+current_editing_path_filename = None
+
+# 导览执行器（scan 风格状态机）相关
+TOUR_RUNTIME_DIR = '/home/unitree/tang/exhibition_paths/_runtime'
+TOUR_CMD_FILE = os.path.join(TOUR_RUNTIME_DIR, 'cmd.json')
+TOUR_STATUS_FILE = os.path.join(TOUR_RUNTIME_DIR, 'status.json')
+TOUR_LOG_FILE = os.path.join(TOUR_RUNTIME_DIR, 'runner.log')
+TOUR_RUNNER_SCRIPT = '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/high_level/exhibition_tour_runner.py'
+NAV_LOG_FILE = '/home/unitree/tang/navigation.log'
+G1NAV_DIR = os.path.expanduser('~/tang/WK/G1Nav2D')
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web_arm_control_state.json')
+tour_cmd_seq = 0
+tour_status_cache = {}
+tour_monitor_started = False
+tour_log_handle = None
+navigation_log_handle = None
 
 # 舞蹈目录：id -> {"name": 中文名, "keys": [按键名...], "default_duration": 秒}
 # 按键名对应虚拟遥控器键位 (R1/L1/Start/Select/R2/L2/A/B/X/Y/Up/Right/Down/Left)
@@ -168,6 +188,481 @@ MAP_DIR = '/home/unitree/tang/map'
 
 # PCD 点云地图目录（每个地图可以有自己的 PCD 文件）
 PCD_DIR = os.path.expanduser('~/tang/WK/G1Nav2D/src/fastlio2/PCD')
+
+def _stopmove_now(tag="stop"):
+    """立即向宇树底盘发送 StopMove，退出行走步态。"""
+    try:
+        if initialized and loco_client is not None:
+            loco_client.StopMove()
+            print(f"[STOP] StopMove sent: {tag}")
+            return True
+    except Exception as e:
+        print(f"[STOP] StopMove failed ({tag}): {e}")
+    return False
+
+def _cancel_move_base_goal_and_zero_cmd():
+    """取消 move_base 全部目标，并向 /cmd_vel 发一条零速，防止 MPC 继续使用旧目标。"""
+    try:
+        g1nav_dir = os.path.expanduser('~/tang/WK/G1Nav2D')
+        env = os.environ.copy()
+        env['ROS_MASTER_URI'] = 'http://localhost:11311'
+        goid = "{header: {stamp: {secs: 0, nsecs: 0}, frame_id: ''}, goal_id: {stamp: {secs: 0, nsecs: 0}, id: ''}}"
+        twist = "{linear: {x: 0.0, y: 0.0, z: 0.0}, angular: {x: 0.0, y: 0.0, z: 0.0}}"
+        cmd = (
+            f"source {g1nav_dir}/devel/setup.bash >/dev/null 2>&1; "
+            f"timeout 2 rostopic pub -1 /move_base/cancel actionlib_msgs/GoalID \"{goid}\" >/dev/null 2>&1; "
+            f"timeout 2 rostopic pub -1 /cmd_vel geometry_msgs/Twist \"{twist}\" >/dev/null 2>&1"
+        )
+        subprocess.run(['bash', '-c', cmd], env=env, timeout=6, capture_output=True)
+        print("[STOP] move_base cancel + zero cmd_vel sent")
+    except Exception as e:
+        print(f"[STOP] cancel/zero failed: {e}")
+
+
+def _cancel_move_base_goal_and_zero_cmd_async():
+    """异步取消目标/零速，用于急停/接管，避免阻塞响应。"""
+    try:
+        env = os.environ.copy()
+        env['ROS_MASTER_URI'] = 'http://localhost:11311'
+        goid = "{header: {stamp: {secs: 0, nsecs: 0}, frame_id: ''}, goal_id: {stamp: {secs: 0, nsecs: 0}, id: ''}}"
+        twist = "{linear: {x: 0.0, y: 0.0, z: 0.0}, angular: {x: 0.0, y: 0.0, z: 0.0}}"
+        cmd = (
+            f"source {G1NAV_DIR}/devel/setup.bash >/dev/null 2>&1; "
+            f"timeout 2 rostopic pub -1 /move_base/cancel actionlib_msgs/GoalID \"{goid}\" >/dev/null 2>&1; "
+            f"timeout 2 rostopic pub -1 /cmd_vel geometry_msgs/Twist \"{twist}\" >/dev/null 2>&1"
+        )
+        subprocess.Popen(
+            ['bash', '-c', cmd], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        print("[STOP] async cancel + zero dispatched")
+        return True
+    except Exception as e:
+        print(f"[STOP] async cancel/zero failed: {e}")
+        return False
+
+def _hard_stop_path(tag="stop_path"):
+    """用户按下停止时：先禁用 MPC，再停底盘、取消目标/零速，最后再停一次底盘。"""
+    _set_mpc_enabled(False)
+    _stopmove_now(tag)
+    _cancel_move_base_goal_and_zero_cmd()
+    _stopmove_now(tag + "-post")
+
+# ==================== 导览执行器 / 导航生命周期辅助 ====================
+
+def _read_json_file(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _write_json_atomic(path, payload):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[JSON] 写入失败 {path}: {e}")
+        return False
+
+
+def _ros_bash(cmd, timeout=8):
+    env = os.environ.copy()
+    env['ROS_MASTER_URI'] = 'http://localhost:11311'
+    return subprocess.run(
+        ['bash', '-c', f"source {G1NAV_DIR}/devel/setup.bash >/dev/null 2>&1; {cmd}"],
+        env=env, capture_output=True, text=True, timeout=timeout
+    )
+
+
+def _set_mpc_enabled(enabled):
+    """通过 /mpc_enable 让 MPC 立即停止跟随（False 时保持静默，交给手动控制）。"""
+    msg = 'true' if enabled else 'false'
+    try:
+        res = _ros_bash(
+            f'timeout 1.5 rostopic pub -1 /mpc_enable std_msgs/Bool "{{data: {msg}}}"',
+            timeout=4
+        )
+        print(f"[MPC] enable={enabled} rc={res.returncode}")
+        return res.returncode == 0
+    except Exception as e:
+        print(f"[MPC] enable={enabled} failed: {e}")
+        return False
+
+
+def _set_mpc_enabled_async(enabled):
+    """异步发布 /mpc_enable，用于急停/摇杆接管，避免阻塞 StopMove。"""
+    msg = 'true' if enabled else 'false'
+    env = os.environ.copy()
+    env['ROS_MASTER_URI'] = 'http://localhost:11311'
+    cmd = (
+        f"source {G1NAV_DIR}/devel/setup.bash >/dev/null 2>&1; "
+        f"timeout 1.5 rostopic pub -1 /mpc_enable std_msgs/Bool \"{{data: {msg}}}\""
+    )
+    try:
+        subprocess.Popen(
+            ['bash', '-c', cmd], env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True
+        )
+        print(f"[MPC] async enable={enabled}")
+        return True
+    except Exception as e:
+        print(f"[MPC] async enable={enabled} failed: {e}")
+        return False
+
+
+def _capture_current_pose():
+    """用 TF map->base_link 读取当前位置；失败时抛出 RuntimeError。"""
+    import re
+    if not navigation_running:
+        raise RuntimeError('请先启动导航功能')
+    try:
+        res = _ros_bash('timeout 2 rosrun tf tf_echo map base_link 2>&1', timeout=6)
+    except Exception as e:
+        raise RuntimeError(f'获取位置超时: {e}')
+    out = res.stdout or ''
+    if 'Translation' not in out:
+        raise RuntimeError('无法从TF获取位置，请确保导航已启动且定位正常')
+    match = re.search(r'Translation:\s*\[([-\d.]+),\s*([-\d.]+),\s*([-\d.]+)\]', out)
+    if not match:
+        raise RuntimeError('无法解析TF位置数据')
+    x = float(match.group(1))
+    y = float(match.group(2))
+    yaw = 0.0
+    rot = re.search(
+        r'Rotation.*?Quaternion\s*\[([-\d.]+),\s*([-\d.]+),\s*([-\d.]+),\s*([-\d.]+)\]',
+        out, re.DOTALL
+    )
+    if rot:
+        qx, qy, qz, qw = [float(v) for v in rot.groups()]
+        yaw = math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+    return {'x': x, 'y': y, 'yaw': yaw}
+
+
+def _normalize_waypoints(waypoints):
+    """补齐 task/dance/say 字段，过滤非法坐标，供 runner 使用。"""
+    out = []
+    for wp in waypoints or []:
+        if not isinstance(wp, dict):
+            continue
+        try:
+            x = float(wp.get('x'))
+            y = float(wp.get('y'))
+            yaw = float(wp.get('yaw', 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+            continue
+        say_texts = wp.get('say_texts')
+        if isinstance(say_texts, str):
+            say_texts = [say_texts]
+        if not say_texts and wp.get('say_text'):
+            say_texts = [wp.get('say_text')]
+        say_texts = [str(t) for t in (say_texts or []) if str(t).strip()]
+        task_type = wp.get('task_type', 'arm') or 'arm'
+        dance_id = str(wp.get('dance_id', '') or '')
+        dance_keys = wp.get('dance_keys') or DANCE_CATALOG.get(dance_id, {}).get('keys', [])
+        dance_duration = float(wp.get(
+            'dance_duration',
+            DANCE_CATALOG.get(dance_id, {}).get('default_duration', 15)
+        ))
+        try:
+            action_id = int(wp.get('action_id', 25))
+        except (TypeError, ValueError):
+            action_id = 25
+        out.append({
+            'id': len(out) + 1,
+            'x': x, 'y': y, 'yaw': yaw,
+            'action_id': action_id,
+            'say_texts': say_texts,
+            'task_type': task_type,
+            'dance_id': dance_id,
+            'dance_keys': dance_keys,
+            'dance_duration': dance_duration,
+        })
+    return out
+
+
+def _save_selected_map_state():
+    _write_json_atomic(STATE_FILE, {
+        'selected_map': selected_map,
+        'updated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+    })
+
+
+def _load_selected_map_state():
+    global selected_map
+    data = _read_json_file(STATE_FILE) or {}
+    name = data.get('selected_map')
+    if name and os.path.exists(os.path.join(MAP_DIR, f'{name}.yaml')):
+        selected_map = name
+        print(f"[MAP] 已恢复上次选择的地图: {name}")
+    elif name:
+        print(f"[MAP] 上次选择的地图已不存在，忽略: {name}")
+
+
+def _path_map_mismatch(path_data):
+    path_map = (path_data or {}).get('map_name')
+    if path_map and selected_map and path_map != selected_map:
+        return f'路径记录在地图 [{path_map}]，当前选中 [{selected_map}]'
+    return None
+
+
+def _save_exhibition_path_file(filename, name, waypoints, map_name=None):
+    os.makedirs(EXHIBITION_PATH_DIR, exist_ok=True)
+    file_path = os.path.join(EXHIBITION_PATH_DIR, filename)
+    created = time.strftime('%Y-%m-%d %H:%M:%S')
+    if os.path.exists(file_path):
+        old = _read_json_file(file_path) or {}
+        created = old.get('created_time', created)
+    path_data = {
+        'name': name or os.path.splitext(filename)[0],
+        'created_time': created,
+        'updated_time': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'map_name': map_name if map_name is not None else selected_map,
+        'map_origin': MAP_ORIGINS.get(selected_map),
+        'waypoints': waypoints,
+        'total_waypoints': len(waypoints),
+    }
+    _write_json_atomic(file_path, path_data)
+    return file_path, path_data
+
+
+def _tour_write_cmd(cmd, payload=None):
+    global tour_cmd_seq
+    tour_cmd_seq += 1
+    data = {'seq': tour_cmd_seq, 'cmd': cmd, 'ts': time.time()}
+    if payload:
+        data.update(payload)
+    ok = _write_json_atomic(TOUR_CMD_FILE, data)
+    return tour_cmd_seq if ok else None
+
+
+def _tour_read_status():
+    global tour_status_cache
+    status = _read_json_file(TOUR_STATUS_FILE)
+    if isinstance(status, dict):
+        tour_status_cache = status
+    return status
+
+
+def _tour_runner_active():
+    return exhibition_running and exhibition_mode == 'runner'
+
+
+def _terminate_process_group(proc, timeout=8):
+    if proc is None:
+        return True
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGINT)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+        return True
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return False
+
+
+NAV_NODE_PATTERNS = [
+    'navigation.launch', 'move_base', 'rviz', 'rosmaster', 'roscore', 'rosout',
+    'tf2_ros.*buffer_server', 'robot_state_publisher',
+    'localizer_node', 'livox_ros_driver2_node', 'slam_reloc.py',
+    'downsample_pointcloud', 'body2any_pointcloud', 'velocity_smoother_ema',
+    'costmap_clear', 'pointcloud_to_laserscan_node', 'livox_to_scan',
+    'map_server.*map_2d', 'camera_nodelet_manager', 'openni2',
+    '/body /base_link', '/slam_odom /odom',
+]
+
+MAPPING_NODE_PATTERNS = [
+    'mapping.launch', 'map_builder_node', 'octomap_server',
+    'livox_ros_driver2_node', 'livox_lidar_publisher2',
+    'map_server', 'rviz', 'rosmaster', 'roscore', 'rosout',
+    'tf2_ros.*buffer_server', 'robot_state_publisher',
+]
+
+
+def _cleanup_nav_nodes():
+    """只清理导航链路节点；建图/语音/蓝牙等其他服务不在此列表。"""
+    for pattern in NAV_NODE_PATTERNS:
+        subprocess.run(['pkill', '-9', '-f', pattern], capture_output=True)
+    time.sleep(0.5)
+
+
+def _check_scan_publishers():
+    try:
+        res = _ros_bash('timeout 3 rostopic info /scan 2>&1', timeout=5)
+        out = res.stdout or ''
+        if 'Publishers:' not in out:
+            return False, out.strip()[:200]
+        pub_part = out.split('Publishers:', 1)[1].split('Subscribers:', 1)[0]
+        return pub_part.strip().count('*') > 0, pub_part.strip()[:200]
+    except Exception as e:
+        return False, str(e)
+
+
+MPC_NODE_NAME = '/unitree_mpc_controller'
+
+
+def _ros_node_registered(name=MPC_NODE_NAME):
+    """检查节点是否真正注册到 ROS master。
+
+    进程活着但没注册（例如在导航/rosmaster 启动之前就启动 MPC），
+    MPC 会完全脱离 ROS 图：界面显示运控运行中，但 /cmd_vel 无人转发。
+    """
+    try:
+        res = _ros_bash('timeout 4 rosnode list 2>&1', timeout=8)
+        return name in (res.stdout or '')
+    except Exception:
+        return False
+
+
+def _wait_node_registered(name=MPC_NODE_NAME, timeout=6.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _ros_node_registered(name):
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _stop_legacy_exhibition(reason='停止一键展览'):
+    global exhibition_running, exhibition_process, exhibition_mode
+    _hard_stop_path(reason)
+    subprocess.run(['pkill', '-9', '-f', 'multi_nav_hys'], capture_output=True)
+    subprocess.run(['pkill', '-9', '-f', 'multi_waypoint_nav'], capture_output=True)
+    subprocess.run(['pkill', '-9', '-f', 'python3.9.*multi_nav'], capture_output=True)
+    if exhibition_process:
+        try:
+            exhibition_process.kill()
+        except Exception:
+            pass
+    exhibition_process = None
+    exhibition_running = False
+    exhibition_mode = None
+    socketio.emit('exhibition_status', {'status': 'stopped', 'message': reason})
+    return True
+
+
+def _stop_tour_runner(reason='停止导览', graceful_wait=2.5, fast=False):
+    """scan 风格停止：先发 stop 让执行器取消目标/停底盘，再兜底终止。
+
+    执行器收到 stop 后自己会 cancel goal + 零速 + StopMove + mpc_enable False，
+    因此这里不再同步等待 ROS CLI（否则停止接口会在 5s 以上）；
+    额外兜底全部异步派发，保证接口亚秒级返回。
+    """
+    global exhibition_running, exhibition_process, exhibition_mode
+    if exhibition_mode == 'legacy':
+        return _stop_legacy_exhibition(reason)
+    proc = exhibition_process
+    if exhibition_mode == 'runner':
+        _tour_write_cmd('stop')
+        deadline = time.time() + (0.8 if fast else graceful_wait)
+        while time.time() < deadline:
+            status = _tour_read_status() or {}
+            if status.get('state') in ('stopped', 'done', 'error'):
+                break
+            if proc is not None and proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        _cancel_move_base_goal_and_zero_cmd_async()
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            time.sleep(0.2 if fast else 0.3)
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+    subprocess.run(['pkill', '-9', '-f', 'exhibition_tour_runner.py'], capture_output=True)
+    exhibition_process = None
+    exhibition_running = False
+    exhibition_mode = None
+    if initialized and loco_client is not None:
+        try:
+            loco_client.StopMove()
+        except Exception:
+            pass
+    socketio.emit('exhibition_status', {'status': 'stopped', 'message': reason})
+    return True
+
+
+def _start_tour_monitor():
+    global tour_monitor_started
+    if tour_monitor_started:
+        return
+    tour_monitor_started = True
+    threading.Thread(target=_tour_monitor_loop, daemon=True).start()
+
+
+def _tour_monitor_loop():
+    """监控导览执行器：推送进度、复位 exhibition_running、上报异常退出。"""
+    global exhibition_running, exhibition_process, exhibition_mode, tour_status_cache
+    last_sig = None
+    last_progress_emit = 0.0
+    while True:
+        try:
+            status = _read_json_file(TOUR_STATUS_FILE)
+            if exhibition_mode == 'runner' and status:
+                tour_status_cache = status
+                sig = (status.get('state'), status.get('idx'),
+                       status.get('message'), status.get('distance'))
+                now = time.time()
+                if sig != last_sig or now - last_progress_emit > 1.0:
+                    last_sig = sig
+                    last_progress_emit = now
+                    socketio.emit('exhibition_progress', status)
+                state = status.get('state')
+                if state in ('done', 'stopped', 'error') and exhibition_running:
+                    exhibition_running = False
+                    socketio.emit('exhibition_status', {
+                        'status': 'completed' if state == 'done' else (
+                            'stopped' if state == 'stopped' else 'error'),
+                        'state': state,
+                        'message': status.get('message', ''),
+                    })
+            if exhibition_process is not None and exhibition_process.poll() is not None:
+                rc = exhibition_process.returncode
+                if exhibition_mode == 'runner':
+                    state = (tour_status_cache or {}).get('state')
+                    if exhibition_running and state not in ('done', 'stopped', 'error'):
+                        exhibition_running = False
+                        socketio.emit('exhibition_status', {
+                            'status': 'error',
+                            'message': f'导览执行器异常退出 (rc={rc})'
+                        })
+                elif exhibition_mode == 'legacy' and exhibition_running:
+                    exhibition_running = False
+                    socketio.emit('exhibition_status', {
+                        'status': 'completed',
+                        'message': '一键展览已结束'
+                    })
+                exhibition_process = None
+                exhibition_mode = None
+            elif exhibition_process is None and exhibition_mode is not None and not exhibition_running:
+                exhibition_mode = None
+            time.sleep(0.4)
+        except Exception as e:
+            print(f"[TOUR] monitor error: {e}")
+            time.sleep(1)
+
 
 def _load_map_origins_from_yaml():
     """启动时扫描地图目录，从所有.yaml文件动态加载origin"""
@@ -298,6 +793,8 @@ def list_available_pcds():
 
 # 启动时立即加载所有地图原点
 _load_map_origins_from_yaml()
+_load_selected_map_state()
+_start_tour_monitor()
 
 # 启动时打印可用 PCD 文件信息
 print("\n" + "="*60)
@@ -402,9 +899,10 @@ class VirtualRemotePublisher:
         """独立初始化DDS通道和Publisher（与参考项目一致）"""
         global _dds_channel_initialized
         try:
-            if not _dds_channel_initialized:
-                ChannelFactoryInitialize(0, network_interface)
-                _dds_channel_initialized = True
+            with _dds_init_lock:
+                if not _dds_channel_initialized:
+                    ChannelFactoryInitialize(0, network_interface)
+                    _dds_channel_initialized = True
             self.publisher = ChannelPublisher("rt/wirelesscontroller", WirelessController_)
             self.publisher.Init()
             self.initialized = True
@@ -825,10 +1323,16 @@ def _dds_odom_callback(msg: SportModeState_):
 
 # DDS通道是否已初始化（ChannelFactoryInitialize只能调用一次）
 _dds_channel_initialized = False
+# 防止 SocketIO 虚拟遥控器初始化与主 SDK 初始化线程并发调用 ChannelFactoryInitialize
+# （并发初始化曾导致 web_arm_control SEGV/ILL 崩溃）
+_dds_init_lock = threading.Lock()
 
 # BMS_SOC_PATCH —— 电量（BmsState.soc），/api/status 返回 battery
-# BMS_SUB_REF_PATCH —— 必须持有订阅对象，否则被 GC 后回调会踩空导致 SEGV
+# DDS 订阅对象必须被全局持有，否则被 GC 后 DDS 回调线程踩空导致 SEGV。
+# _dds_subs 保存所有创建过的订阅对象，避免任何局部变量被回收。
 _bms_sub = None
+_odom_sub = None
+_dds_subs = []
 bms_soc = None
 bms_voltage = None
 bms_temperature = None
@@ -850,15 +1354,17 @@ def _dds_bms_callback(msg):
 
 def init_clients(network_interface):
     """初始化机械臂客户端和运动控制客户端"""
-    global arm_client, loco_client, initialized, _dds_channel_initialized, _bms_sub
+    global arm_client, loco_client, initialized, _dds_channel_initialized
+    global _bms_sub, _odom_sub
     
     if initialized:
         return True
     
     try:
-        if not _dds_channel_initialized:
-            ChannelFactoryInitialize(0, network_interface)
-            _dds_channel_initialized = True
+        with _dds_init_lock:
+            if not _dds_channel_initialized:
+                ChannelFactoryInitialize(0, network_interface)
+                _dds_channel_initialized = True
 
         loco_client = LocoClient()
         loco_client.SetTimeout(10.0)
@@ -878,17 +1384,23 @@ def init_clients(network_interface):
         voice_action_controller.init_audio(network_interface)
         voice_action_controller.set_arm_client(arm_client)
 
-        odom_sub = ChannelSubscriber("rt/odommodestate", SportModeState_)
-        odom_sub.Init(_dds_odom_callback)
+        # 订阅对象必须被模块级变量强引用；重试时复用，避免旧对象被回收。
+        if _odom_sub is None:
+            _odom_sub = ChannelSubscriber("rt/odommodestate", SportModeState_)
+            _odom_sub.Init(_dds_odom_callback)
+            _dds_subs.append(_odom_sub)
 
-        for _bms_topic in ("rt/lf/bmsstate", "rt/bmsstate", "lf/bmsstate"):
-            try:
-                _bms_sub = ChannelSubscriber(_bms_topic, BmsState_)
-                _bms_sub.Init(_dds_bms_callback)
-                print(f"✅ BMS 订阅成功: {_bms_topic}")
-                break
-            except Exception as _e:
-                print(f"⚠️  BMS 订阅失败 {_bms_topic}: {_e}")
+        if _bms_sub is None:
+            for _bms_topic in ("rt/lf/bmsstate", "rt/bmsstate", "lf/bmsstate"):
+                try:
+                    sub = ChannelSubscriber(_bms_topic, BmsState_)
+                    sub.Init(_dds_bms_callback)
+                    _bms_sub = sub
+                    _dds_subs.append(sub)
+                    print(f"✅ BMS 订阅成功: {_bms_topic}")
+                    break
+                except Exception as _e:
+                    print(f"⚠️  BMS 订阅失败 {_bms_topic}: {_e}")
 
         initialized = True
         print(f"✅ SDK客户端初始化成功 (网络接口: {network_interface})")
@@ -897,6 +1409,153 @@ def init_clients(network_interface):
     except Exception as e:
         print(f"❌ SDK客户端初始化失败: {e}")
         return False
+
+# ===== DANCE_API_PATCH：自训练舞蹈策略接口（只读复用 g1_ctrl 的 DDS 通道） =====
+_dance_lock = threading.Lock()
+_dance_pub = None
+_dance_sub = None  # 必须全局持有订阅对象，否则被 GC 后回调踩空导致 SEGV
+_dance_events = []
+_dance_cfg = None
+DANCE_CFG_PATH = '/home/unitree/huang/g1_mcp/dances.json'
+DANCE_FSM_RUN = 802
+DANCE_BLOCKED_FSM = {503, 1000, 1, 0}
+
+
+def _dance_init():
+    """懒初始化发布器/事件订阅器（DDS 通道由 app.py 的 init_clients 初始化）。"""
+    global _dance_pub, _dance_cfg, _dance_sub
+    if _dance_pub is not None:
+        return
+    if not os.path.exists(DANCE_CFG_PATH):
+        raise RuntimeError('舞蹈清单不存在: ' + DANCE_CFG_PATH)
+    with open(DANCE_CFG_PATH, encoding='utf-8') as f:
+        _dance_cfg = json.load(f)
+    _dance_pub = ChannelPublisher('rt/g1mcp/cmd', String_)
+    _dance_pub.Init()
+    _dance_sub = ChannelSubscriber('rt/g1joystick/event', String_)
+    _dance_sub.Init(_dance_on_event)
+
+
+def _dance_on_event(msg):
+    text = getattr(msg, 'data', '') or ''
+    with _dance_lock:
+        _dance_events.append((time.time(), text))
+        if len(_dance_events) > 50:
+            del _dance_events[:len(_dance_events) - 50]
+
+
+def _dance_wait_event(expected, timeout=2.5):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        with _dance_lock:
+            for ts, text in _dance_events:
+                if text == expected and time.time() - ts < 20:
+                    return True
+        time.sleep(0.05)
+    return False
+
+
+def _dance_fsm():
+    """读取当前 FSM（7001 = GetFsmId），失败返回 None。"""
+    try:
+        if not initialized or loco_client is None:
+            return None
+        code, data = loco_client._Call(7001, '{}')
+        if code == 0 and data:
+            v = json.loads(data).get('data')
+            return int(v) if isinstance(v, int) else None
+    except Exception as e:
+        print('[Dance] get fsm failed:', e)
+    return None
+
+
+def _dance_resolve(name):
+    if not name:
+        return None
+    cfg = _dance_cfg or {}
+    dances = cfg.get('dances', {})
+    key = str(name).strip()
+    if key in dances:
+        return key
+    alias = cfg.get('aliases', {})
+    if key.lower() in alias:
+        return alias[key.lower()]
+    for k, v in dances.items():
+        if key == v.get('name') or key == v.get('note'):
+            return k
+    return None
+
+
+@app.route('/api/dance/list', methods=['GET'])
+def api_dance_list():
+    try:
+        _dance_init()
+        cfg = _dance_cfg or {}
+        items = []
+        for key, info in (cfg.get('dances') or {}).items():
+            items.append({
+                'key': key,
+                'name': info.get('name', key),
+                'duration': info.get('duration', '?'),
+                'bgm': info.get('bgm', '-'),
+            })
+        return jsonify({'ok': True, 'dances': items,
+                        'safety': cfg.get('safety', {})})
+    except Exception as e:
+        return jsonify({'ok': False, 'message': str(e)}), 500
+
+
+@app.route('/api/dance/play', methods=['POST'])
+def api_dance_play():
+    try:
+        _dance_init()
+    except Exception as e:
+        return jsonify({'ok': False, 'message': str(e)}), 500
+    data = request.get_json() or {}
+    key = _dance_resolve(data.get('dance', ''))
+    if not key:
+        return jsonify({'ok': False, 'message': '未知舞蹈'}), 400
+    if subprocess.run(['pgrep', '-f', 'g1_ctrl'], capture_output=True).returncode != 0:
+        return jsonify({'ok': False, 'message': 'g1_ctrl 未运行，无法播放舞蹈'}), 500
+    with _dance_lock:
+        fsm = _dance_fsm()
+        if fsm in DANCE_BLOCKED_FSM:
+            return jsonify({'ok': False, 'message': '当前状态不能播放舞蹈，请先回到站立/走跑'}), 400
+        if fsm is not None and fsm != DANCE_FSM_RUN:
+            return jsonify({'ok': False, 'message': '当前 FSM=%s，不能播放舞蹈' % fsm}), 400
+        try:
+            _dance_pub.Write(String_(data=key))
+        except Exception as e:
+            return jsonify({'ok': False, 'message': '指令发布失败: ' + str(e)}), 500
+    ok = _dance_wait_event('start:' + key, 3.0)
+    if not ok:
+        return jsonify({'ok': False, 'message': '已发送但未收到启动事件，请检查 g1_ctrl'}), 500
+    info = (_dance_cfg or {}).get('dances', {}).get(key, {})
+    return jsonify({'ok': True, 'dance': key,
+                    'name': info.get('name', key),
+                    'duration': info.get('duration', '?'),
+                    'message': '已开始播放'})
+
+
+@app.route('/api/dance/stop', methods=['POST'])
+def api_dance_stop():
+    try:
+        _dance_init()
+        _dance_pub.Write(String_(data='stop'))
+        return jsonify({'ok': True, 'message': '已发送停止指令'})
+    except Exception as e:
+        return jsonify({'ok': False, 'message': str(e)}), 500
+
+
+@app.route('/api/dance/status', methods=['GET'])
+def api_dance_status():
+    with _dance_lock:
+        last = _dance_events[-1][1] if _dance_events else ''
+        current = last.split(':', 1)[1] if last.startswith(('start:', 'stop:')) else None
+        if last.startswith('stop:'):
+            current = None
+    return jsonify({'ok': True, 'current': current, 'fsm': _dance_fsm()})
+
 
 @app.route('/')
 def index():
@@ -1134,6 +1793,28 @@ def get_voice_actions():
 
 
 
+# ===== TELEMETRY_SIGNAL_PATCH：WiFi 信号质量（给 App 遥测用） =====
+def _wifi_signal_quality():
+    """返回当前 WiFi 信号质量 0-100；读不到返回 None。"""
+    try:
+        out = subprocess.check_output(['nmcli', '-t', '-f', 'SIGNAL', 'device', 'wifi', 'list', '--rescan', 'no'],
+                                      stderr=subprocess.DEVNULL, timeout=2)
+        vals = [int(x) for x in out.decode('utf-8', 'replace').split() if x.strip().isdigit()]
+        if vals:
+            return max(vals)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(['iwconfig'], stderr=subprocess.STDOUT, timeout=2)
+        import re as _re
+        m = _re.search(r'Link Quality=(\d+)/(\d+)', out.decode('utf-8', 'replace'))
+        if m:
+            return round(int(m.group(1)) * 100 / int(m.group(2)))
+    except Exception:
+        pass
+    return None
+
+
 @app.route('/api/status')
 def get_status():
     """获取状态"""
@@ -1147,6 +1828,17 @@ def get_status():
         'loco_running': loco_running,
         'xiaoye_running': xiaoye_running,
         'exhibition_running': exhibition_running,
+        'exhibition_mode': exhibition_mode,
+        'exhibition_state': (tour_status_cache or {}).get('state') if exhibition_mode == 'runner' else None,
+        'exhibition_progress': ({
+            'idx': (tour_status_cache or {}).get('idx'),
+            'total': (tour_status_cache or {}).get('total'),
+            'loop': (tour_status_cache or {}).get('loop'),
+            'repeat_count': (tour_status_cache or {}).get('repeat_count'),
+            'distance': (tour_status_cache or {}).get('distance'),
+            'message': (tour_status_cache or {}).get('message'),
+            'alert': (tour_status_cache or {}).get('alert'),
+        } if exhibition_mode == 'runner' else None),
         'mapping_running': mapping_running,
         'selected_map': selected_map,
         'current_gear': current_gear,
@@ -1154,6 +1846,8 @@ def get_status():
         'battery': bms_soc,
         'battery_voltage': bms_voltage,
         'battery_temp': bms_temperature,
+        'signal': _wifi_signal_quality(),
+        'error_code': None,  # G1 暂无统一错误码字段，保留兼容
         'control_mode': ('MPC · %d 档' % current_gear) if loco_running else ('REST · %d 档' % current_gear),
         'fsm_modes': {str(k): v for k, v in FSM_MODES.items()},
         'gear_speeds': {str(k): v for k, v in GEAR_SPEEDS.items()},
@@ -1181,7 +1875,7 @@ def get_actions():
 
 @app.route('/api/set_velocity', methods=['POST'])
 def set_velocity():
-    """设置速度（摇杆/键盘控制）"""
+    """设置速度（摇杆/键盘控制）。导览中摇杆一动即接管（scan 风格）。"""
     if not initialized or loco_client is None:
         return jsonify({'success': False, 'message': '运动控制未初始化'}), 400
     data = request.get_json() or {}
@@ -1189,7 +1883,33 @@ def set_velocity():
     vy = float(data.get('vy', 0.0))
     wz = float(data.get('wz', 0.0))
     try:
-        if abs(vx) < 0.005 and abs(vy) < 0.005 and abs(wz) < 0.005:
+        moving = abs(vx) >= 0.005 or abs(vy) >= 0.005 or abs(wz) >= 0.005
+        if exhibition_running and moving:
+            # 摇杆接管：停底盘/取消导览，再进入手动控制（scan 风格）。
+            # MPC 禁用与取消目标异步派发，保证摇杆响应；MPC 自身还有 0.5s
+            # 无指令看门狗，会主动减速并静默，不会与手动控制抢底盘。
+            loco_client.StopMove()
+            _set_mpc_enabled_async(False)
+            if exhibition_mode == 'runner':
+                _stop_tour_runner('摇杆接管，导览已停止', fast=True)
+            else:
+                _stop_legacy_exhibition('摇杆接管，展览已停止')
+            # 导览停止后底盘可能停在站立/停止步态；手动接管需恢复常规走路，
+            # 否则后续 Move 会被底盘忽略（与建图时的摇杆前提一致）。
+            try:
+                loco_client.SetFsmId(501)
+            except Exception as _fsm_err:
+                print(f"[TOUR] takeover SetFsmId(501) failed: {_fsm_err}")
+            time.sleep(0.2)
+            socketio.emit('exhibition_status', {
+                'status': 'stopped',
+                'message': '摇杆接管，导览已停止'
+            })
+            print("[TOUR] joystick takeover, tour stopped")
+        if exhibition_running and not moving:
+            # 导览中摇杆回中，不要用零速打断 move_base。
+            return jsonify({'success': True, 'message': '导览中，摇杆未接管'})
+        if not moving:
             loco_client.StopMove()
         else:
             loco_client.Move(vx, vy, wz)
@@ -1199,12 +1919,22 @@ def set_velocity():
 
 @app.route('/api/emergency_stop', methods=['POST'])
 def emergency_stop():
-    """急停"""
+    """急停：先停止导览/禁用 MPC，再取消 move_base 目标、零速与 StopMove。"""
     if not initialized or loco_client is None:
         return jsonify({'success': False, 'message': '运动控制未初始化'}), 400
     try:
+        # 急停优先：先直接停底盘，其余兜底全部异步派发，保证亚秒级响应。
         loco_client.StopMove()
-        return jsonify({'success': True, 'message': '急停成功'})
+        _set_mpc_enabled_async(False)
+        if exhibition_running:
+            if exhibition_mode == 'runner':
+                _stop_tour_runner('急停', fast=True)
+            else:
+                _stop_legacy_exhibition('急停')
+        _cancel_move_base_goal_and_zero_cmd_async()
+        loco_client.StopMove()
+        socketio.emit('emergency_stopped', {'message': '急停已触发'})
+        return jsonify({'success': True, 'message': '急停成功，导览已停止'})
     except Exception as e:
         return jsonify({'success': False, 'message': f'急停失败: {str(e)}'}), 500
 
@@ -1268,7 +1998,7 @@ def get_velocity():
 @app.route('/api/start_navigation', methods=['POST'])
 def start_navigation():
     """启动导航功能（包含RViz画面 - VNC交互式）"""
-    global navigation_running, navigation_process, rviz_streaming, vnc_process, websockify_process
+    global navigation_running, navigation_process, rviz_streaming, vnc_process, websockify_process, navigation_log_handle
     
     if navigation_running:
         return jsonify({'success': False, 'message': '导航已经在运行中'}), 400
@@ -1284,19 +2014,12 @@ def start_navigation():
 
     try:
         print("=== 开始清理残留进程 ===")
-        
-        subprocess.run(['pkill', '-9', '-f', 'navigation.launch'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'move_base'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rviz'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'roslaunch'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rosmaster'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'roscore'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rosout'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'tf2_ros.*buffer_server'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'robot_state_publisher'], capture_output=True)
+        if exhibition_running:
+            _stop_tour_runner('启动导航，导览已停止')
+        _set_mpc_enabled(False)
+        _cleanup_nav_nodes()
         subprocess.run(['pkill', '-9', '-f', 'websockify'], capture_output=True)
-        
-        time.sleep(2)
+        time.sleep(1)
         
         g1nav_dir = os.path.expanduser('~/tang/WK/G1Nav2D')
         env = os.environ.copy()
@@ -1366,75 +2089,45 @@ def start_navigation():
         env = os.environ.copy()
         env['DISPLAY'] = VNC_DISPLAY
         g1nav_dir = os.path.expanduser('~/tang/WK/G1Nav2D')
-        gridmap_launch_file = f"{g1nav_dir}/src/fastlio2/launch/gridmap_load.launch"
         env['ROS_PACKAGE_PATH'] = f"{g1nav_dir}/devel:{env.get('ROS_PACKAGE_PATH', '')}"
 
         print("=== 启动导航 roslaunch ===")
         map_yaml_path = f"/home/unitree/tang/map/{selected_map}.yaml"
         print(f"使用地图: {map_yaml_path}")
 
+        # PCD 选择：{map}.pcd 优先，回退 map.pcd / {map}_ground.pcd 优先，回退 ground_map.pcd
+        specific_pcd = os.path.join(PCD_DIR, f'{selected_map}.pcd')
+        reloc_pcd = specific_pcd if os.path.exists(specific_pcd) else os.path.join(PCD_DIR, 'map.pcd')
+        specific_ground = os.path.join(PCD_DIR, f'{selected_map}_ground.pcd')
+        ground_pcd = specific_ground if os.path.exists(specific_ground) else os.path.join(PCD_DIR, 'ground_map.pcd')
+        print(f"📦 重定位 PCD: {os.path.basename(reloc_pcd)}")
+        print(f"📦 地面滤波 PCD (/filtered_cloud): {os.path.basename(ground_pcd)}")
+
+        # 通过 launch 参数传入地图/PCD，不再在运行期改写 launch 源文件。
+        launch_cmd = (
+            f"source {g1nav_dir}/devel/setup.bash && "
+            f"roslaunch fastlio navigation.launch "
+            f"map_yaml:={map_yaml_path} pcd_path:={reloc_pcd} "
+            f"ground_pcd:={ground_pcd} camera_pipeline:=false"
+        )
         try:
-            with open(gridmap_launch_file, 'r') as f:
-                launch_content = f.read()
-
-            import re
-            new_launch_content = re.sub(
-                r'(<arg name="2dmap_file" default=")[^"]*(" />)',
-                rf'\g<1>{map_yaml_path}\g<2>',
-                launch_content
+            navigation_log_handle = open(NAV_LOG_FILE, 'a', encoding='utf-8')
+            navigation_log_handle.write(
+                f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start_navigation "
+                f"map={selected_map} =====\n"
             )
-
-            if new_launch_content != launch_content:
-                with open(gridmap_launch_file, 'w') as f:
-                    f.write(new_launch_content)
-                print(f"✅ 已更新 gridmap_load.launch 中的地图路径为: {map_yaml_path}")
-            else:
-                print(f"⚠️  地图路径已经是: {map_yaml_path}")
+            navigation_log_handle.flush()
         except Exception as e:
-            print(f"⚠️  修改 launch 文件失败: {e}")
-            return jsonify({'success': False, 'message': f'修改地图配置失败：{str(e)}'}), 500
-
-        # 🎯 根据 selected_map 更新 navigation.launch 中的 PCD 路径
-        try:
-            nav_launch_file = f"{g1nav_dir}/src/fastlio2/launch/navigation.launch"
-            with open(nav_launch_file, 'r') as f:
-                nav_content = f.read()
-
-            orig_content = nav_content
-
-            # 1. slam_reloc 的 pcd_path：{map}.pcd → 回退 map.pcd
-            specific_pcd = os.path.join(PCD_DIR, f'{selected_map}.pcd')
-            reloc_pcd = specific_pcd if os.path.exists(specific_pcd) else os.path.join(PCD_DIR, 'map.pcd')
-            nav_content = re.sub(
-                r'(<param name="pcd_path" value=")[^"]*(" />)',
-                rf'\g<1>{reloc_pcd}\g<2>',
-                nav_content
-            )
-            print(f"📦 重定位 PCD: {os.path.basename(reloc_pcd)}")
-
-            # 2. downsample_pointcloud 的 pcd_file：{map}_ground.pcd → 回退 ground_map.pcd
-            specific_ground = os.path.join(PCD_DIR, f'{selected_map}_ground.pcd')
-            ground_pcd = specific_ground if os.path.exists(specific_ground) else os.path.join(PCD_DIR, 'ground_map.pcd')
-            nav_content = re.sub(
-                r'(<arg name="pcd_file" value=")[^"]*("/>)',
-                rf'\g<1>{ground_pcd}\g<2>',
-                nav_content
-            )
-            print(f"📦 地面滤波 PCD (/filtered_cloud): {os.path.basename(ground_pcd)}")
-
-            if nav_content != orig_content:
-                with open(nav_launch_file, 'w') as f:
-                    f.write(nav_content)
-                print(f"✅ 已更新 navigation.launch 中的 PCD 路径")
-        except Exception as e:
-            print(f"⚠️  修改 navigation.launch 失败（使用默认路径）: {e}")
+            print(f"⚠️ 打开导航日志失败（继续启动）: {e}")
+            navigation_log_handle = None
 
         navigation_process = subprocess.Popen(
-            ['bash', '-c', f'source {g1nav_dir}/devel/setup.bash && roslaunch fastlio navigation.launch'],
+            ['bash', '-c', launch_cmd],
             cwd=g1nav_dir,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
+            stdout=navigation_log_handle if navigation_log_handle else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+            start_new_session=True
         )
         
         print("正在启动导航（包含RViz），等待12秒...")
@@ -1442,14 +2135,39 @@ def start_navigation():
         
         result = navigation_process.poll()
         if result is not None:
-            stdout, stderr = navigation_process.communicate()
-            error_msg = f"导航启动失败，返回码: {result}\nSTDERR: {stderr.decode()}"
+            tail = ''
+            try:
+                with open(NAV_LOG_FILE, 'r', encoding='utf-8', errors='replace') as f:
+                    tail = ''.join(f.readlines()[-30:])
+            except Exception:
+                pass
+            error_msg = f"导航启动失败，返回码: {result}\n日志尾部:\n{tail}"
             print(error_msg)
             _stop_vnc()
             return jsonify({'success': False, 'message': error_msg}), 500
         
         navigation_running = True
         rviz_streaming = True
+        scan_ok, scan_info = _check_scan_publishers()
+        print(f"[NAV] /scan publishers ok={scan_ok} info={scan_info}")
+
+        # 若运控进程在导航启动前就存在（未注册到 master），此处自动重启，
+        # 避免"界面显示运控运行中、实际不走"的僵尸 MPC。
+        if loco_running:
+            if _ros_node_registered():
+                _set_mpc_enabled(True)
+                print('[NAV] 运控节点已注册，保持运行')
+            else:
+                print('[NAV] 检测到僵尸运控进程（未注册），自动重启 MPC')
+                _loco_stop()
+                ok_loco, msg_loco, _ = _loco_start('eth0')
+                print(f'[NAV] MPC 自动重启: {ok_loco} {msg_loco}')
+
+        socketio.emit('nav_health', {
+            'scan_ok': scan_ok,
+            'scan_info': scan_info,
+            'message': '/scan 避障数据源正常' if scan_ok else '/scan 暂无发布者，避障可能不可用'
+        })
         
         socketio.emit('navigation_status', {
             'status': 'started',
@@ -1460,7 +2178,10 @@ def start_navigation():
             'message': 'RViz画面已启动（可交互）'
         })
         
-        return jsonify({'success': True, 'message': '导航功能启动成功，RViz画面已就绪（可交互）'})
+        msg = '导航功能启动成功，RViz画面已就绪（可交互）'
+        if not scan_ok:
+            msg += '；⚠️ /scan 暂无发布者，请检查避障链路'
+        return jsonify({'success': True, 'message': msg, 'scan_ok': scan_ok})
         
     except Exception as e:
         _stop_vnc()
@@ -1486,35 +2207,33 @@ def _stop_vnc():
 
 @app.route('/api/stop_navigation', methods=['POST'])
 def stop_navigation():
-    """停止导航功能"""
-    global navigation_running, navigation_process, rviz_streaming
+    """停止导航功能：先优雅停止导览/子进程，再精确清理导航节点。"""
+    global navigation_running, navigation_process, rviz_streaming, navigation_log_handle
     
     if not navigation_running:
         return jsonify({'success': False, 'message': '导航未运行'}), 400
     
     try:
-        subprocess.run(['pkill', '-9', '-f', 'navigation.launch'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'move_base'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rviz'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'roslaunch'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'roscore'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rosout'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'rosmaster'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'tf2_ros.*buffer_server'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'robot_state_publisher'], capture_output=True)
-        
+        if exhibition_running:
+            _stop_tour_runner('停止导航，导览已停止')
+        _set_mpc_enabled(False)
+        _hard_stop_path('stop_navigation')
+
         if navigation_process:
-            try:
-                navigation_process.kill()
-                navigation_process.wait(timeout=5)
-            except:
-                pass
+            _terminate_process_group(navigation_process, timeout=8)
             navigation_process = None
-        
+
+        _cleanup_nav_nodes()
         _stop_vnc()
-        
-        time.sleep(2)
-        
+
+        if navigation_log_handle:
+            try:
+                navigation_log_handle.close()
+            except Exception:
+                pass
+            navigation_log_handle = None
+
+        time.sleep(1)
         navigation_running = False
         rviz_streaming = False
         
@@ -1545,6 +2264,10 @@ def start_mapping():
 
     try:
         print("=== 开始清理残留进程 ===")
+        if exhibition_running:
+            _stop_tour_runner('启动建图，导览已停止')
+        # 建图使用 Tang 手动摇杆（直接 LocoClient），MPC 必须静默。
+        _set_mpc_enabled(False)
 
         subprocess.run(['pkill', '-9', '-f', 'mapping.launch'], capture_output=True)
         subprocess.run(['pkill', '-9', '-f', 'navigation.launch'], capture_output=True)
@@ -1697,6 +2420,10 @@ def stop_mapping():
             mapping_process = None
 
         _stop_vnc()
+
+        # 清理 roslaunch -9 后可能残留的建图子节点（避免孤儿进程占 CPU）。
+        for pattern in MAPPING_NODE_PATTERNS:
+            subprocess.run(['pkill', '-9', '-f', pattern], capture_output=True)
 
         time.sleep(2)
 
@@ -1930,6 +2657,7 @@ def select_map():
             return jsonify({'success': False, 'message': f'地图文件不存在: {map_name}'}), 400
 
         selected_map = map_name
+        _save_selected_map_state()
 
         socketio.emit('map_selected', {
             'status': 'success',
@@ -1946,120 +2674,145 @@ def select_map():
     except Exception as e:
         return jsonify({'success': False, 'message': f'选择地图失败：{str(e)}'}), 500
 
+def _loco_start(network_interface='eth0'):
+    """启动 MPC 速度桥节点；返回 (ok, message, logs)。"""
+    global loco_running, loco_process, loco_log_thread, loco_log_buffer
+    if loco_running and loco_process is not None and loco_process.poll() is None:
+        if _ros_node_registered():
+            _set_mpc_enabled(True)
+            return True, '运动控制已在运行', loco_log_buffer.copy()
+        # 进程存活但未注册到 master（多在导航启动前就点了"开启运动控制"）：
+        # 这类"僵尸 MPC"不会转发 /cmd_vel，必须重启。
+        print('[MPC] 进程存在但未注册到 ROS master，重启 MPC')
+        _loco_stop()
+    if not navigation_running:
+        return False, '请先启动导航功能，再启动运动控制（MPC 需要 ROS master）', loco_log_buffer.copy()
+    try:
+        subprocess.run(['pkill', '-9', '-f', 'g1_control_mpc'], capture_output=True)
+        subprocess.run(['pkill', '-9', '-f', 'python3.9.*g1_control'], capture_output=True)
+        time.sleep(0.5)
+
+        env = os.environ.copy()
+        env['PYTHONPATH'] = f"{os.path.expanduser('~/tang/WK/unitree_sdk2_python')}:{env.get('PYTHONPATH', '')}"
+        env['PYTHONUNBUFFERED'] = '1'
+
+        loco_process = subprocess.Popen(
+            ['python3.9', '-u', '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/high_level/g1_control_mpc_stable_fast.py', network_interface],
+            cwd=os.path.expanduser('~/tang/WK/unitree_sdk2_python/example/g1/high_level'),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True
+        )
+        loco_log_buffer = []
+        loco_running = True
+
+        def read_loco_logs():
+            global loco_log_buffer, loco_running
+            try:
+                while loco_running:
+                    proc = loco_process
+                    if proc is None or proc.poll() is not None:
+                        break
+                    line = proc.stdout.readline()
+                    if line:
+                        loco_log_buffer.append(line.strip())
+                        if len(loco_log_buffer) > 100:
+                            loco_log_buffer.pop(0)
+                        socketio.emit('loco_log', {
+                            'line': line.strip(),
+                            'full_log': loco_log_buffer.copy()
+                        })
+                    else:
+                        time.sleep(0.01)
+            except Exception as e:
+                print(f"日志读取线程异常: {e}")
+
+        loco_log_thread = threading.Thread(target=read_loco_logs, daemon=True)
+        loco_log_thread.start()
+
+        print("正在启动运动控制...")
+        time.sleep(3)
+        if loco_process.poll() is not None:
+            loco_running = False
+            log_content = "\n".join(loco_log_buffer) if loco_log_buffer else "无日志"
+            error_msg = f"运动控制启动失败，返回码: {loco_process.returncode}\n日志: {log_content}"
+            print(error_msg)
+            return False, error_msg, loco_log_buffer.copy()
+
+        if not _wait_node_registered(timeout=6.0):
+            log_content = "\n".join(loco_log_buffer) if loco_log_buffer else "无日志"
+            print(f"[MPC] 未注册到 ROS master，终止。日志: {log_content[:300]}")
+            try:
+                loco_process.kill()
+            except Exception:
+                pass
+            loco_process = None
+            loco_running = False
+            return False, ('运动控制节点未能注册到 ROS master。'
+                           '请确认导航已启动（rosmaster 可用）后重试。'), loco_log_buffer.copy()
+
+        _set_mpc_enabled(True)
+        socketio.emit('loco_status', {'status': 'started', 'message': '运动控制已启动'})
+        return True, '运动控制启动成功', loco_log_buffer.copy()
+    except Exception as e:
+        loco_running = False
+        return False, f'启动运动控制失败：{e}', loco_log_buffer.copy()
+
+
+def _loco_stop():
+    """停止 MPC 节点（手动/建图时保证底盘控制权单一）。"""
+    global loco_running, loco_process
+    try:
+        _set_mpc_enabled_async(False)
+        subprocess.run(['pkill', '-9', '-f', 'g1_control_mpc'], capture_output=True)
+        subprocess.run(['pkill', '-9', '-f', 'python3.9.*g1_control'], capture_output=True)
+        if loco_process:
+            try:
+                loco_process.kill()
+            except Exception:
+                pass
+        loco_process = None
+        time.sleep(0.5)
+        loco_running = False
+        socketio.emit('loco_status', {'status': 'stopped', 'message': '运动控制已停止'})
+        return True, '运动控制已停止'
+    except Exception as e:
+        loco_running = False
+        return False, f'停止运动控制失败：{e}'
+
+
+def _ensure_loco_running(network_interface='eth0'):
+    """导览前确保 MPC 已启动、已注册到 master 并使能；返回 (ok, message)。"""
+    if loco_running and loco_process is not None and loco_process.poll() is None:
+        if _ros_node_registered():
+            _set_mpc_enabled(True)
+            return True, '运动控制已就绪'
+        print('[MPC] 导览前发现僵尸 MPC（未注册），自动重启')
+        _loco_stop()
+    ok, msg, _logs = _loco_start(network_interface)
+    if ok:
+        _set_mpc_enabled(True)
+    return ok, msg
+
+
 @app.route('/api/toggle_loco', methods=['POST'])
 def toggle_loco():
     """切换运动控制状态"""
-    global loco_running, loco_process
-    
+    try:
+        data = request.get_json(silent=True) or {}
+    except Exception:
+        data = {}
+    network_interface = data.get('network_interface', 'eth0')
+
     if loco_running:
-        # 停止运动控制
-        try:
-            # 先使用pkill强制杀死所有相关进程
-            subprocess.run(['pkill', '-9', '-f', 'g1_control_mpc'], capture_output=True)
-            subprocess.run(['pkill', '-9', '-f', 'python3.9.*g1_control'], capture_output=True)
-            
-            # 清理进程对象（不等待，因为进程已经被杀死）
-            if loco_process:
-                try:
-                    loco_process.kill()
-                except:
-                    pass
-                loco_process = None
-            
-            # 等待一下确保进程完全终止
-            time.sleep(1)
-            
-            loco_running = False
-            socketio.emit('loco_status', {
-                'status': 'stopped',
-                'message': '运动控制已停止'
-            })
-            return jsonify({'success': True, 'message': '运动控制已停止'})
-        except Exception as e:
-            return jsonify({'success': False, 'message': f'停止运动控制失败：{str(e)}'}), 500
-    else:
-        # 启动运动控制
-        try:
-            # 启动前先清理残留进程
-            subprocess.run(['pkill', '-9', '-f', 'g1_control_mpc'], capture_output=True)
-            subprocess.run(['pkill', '-9', '-f', 'python3.9.*g1_control'], capture_output=True)
-            time.sleep(0.5)
-            
-            # 设置环境变量
-            env = os.environ.copy()
-            env['PYTHONPATH'] = f"{os.path.expanduser('~/tang/WK/unitree_sdk2_python')}:{env.get('PYTHONPATH', '')}"
-            env['PYTHONUNBUFFERED'] = '1'  # 关键：禁止Python缓冲stdout，防止管道满导致进程阻塞
-            
-            # 获取网络接口（从请求参数或默认值）
-            # 处理空body或非JSON请求
-            try:
-                data = request.get_json() or {}
-            except:
-                data = {}
-            network_interface = data.get('network_interface', 'eth0')
-            
-            # 启动运动控制节点（使用 -u 参数强制无缓冲输出）
-            loco_process = subprocess.Popen(
-                ['python3.9', '-u', '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/high_level/g1_control_mpc_stable_fast.py', network_interface],
-                cwd=os.path.expanduser('~/tang/WK/unitree_sdk2_python/example/g1/high_level'),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
-            
-            # 清空日志缓冲区
-            global loco_log_buffer
-            loco_log_buffer = []
-            
-            # 关键：必须先设置 loco_running = True，再启动日志读取线程
-            # 否则线程的 while loco_running 条件为 False，线程会立即退出
-            # 导致无人读取管道，缓冲区满后进程阻塞，运动控制失效
-            loco_running = True
-            
-            # 创建日志读取线程
-            def read_loco_logs():
-                global loco_log_buffer, loco_running
-                try:
-                    while loco_running and loco_process.poll() is None:
-                        line = loco_process.stdout.readline()
-                        if line:
-                            loco_log_buffer.append(line.strip())
-                            if len(loco_log_buffer) > 100:
-                                loco_log_buffer.pop(0)
-                            
-                            socketio.emit('loco_log', {
-                                'line': line.strip(),
-                                'full_log': loco_log_buffer.copy()
-                            })
-                        else:
-                            time.sleep(0.01)
-                except Exception as e:
-                    print(f"日志读取线程异常: {e}")
-            
-            loco_log_thread = threading.Thread(target=read_loco_logs, daemon=True)
-            loco_log_thread.start()
-            
-            print("正在启动运动控制...")
-            time.sleep(3)
-            
-            # 检查是否正常启动
-            result = loco_process.poll()
-            if result is not None:
-                loco_running = False
-                log_content = "\n".join(loco_log_buffer) if loco_log_buffer else "无日志"
-                error_msg = f"运动控制启动失败，返回码: {result}\n日志: {log_content}"
-                print(error_msg)
-                return jsonify({'success': False, 'message': error_msg}), 500
-            
-            socketio.emit('loco_status', {
-                'status': 'started',
-                'message': '运动控制已启动'
-            })
-            return jsonify({'success': True, 'message': '运动控制启动成功', 'logs': loco_log_buffer.copy()})
-            
-        except Exception as e:
-            return jsonify({'success': False, 'message': f'启动运动控制失败：{str(e)}'}), 500
+        ok, msg = _loco_stop()
+        return jsonify({'success': ok, 'message': msg}), (200 if ok else 500)
+
+    ok, msg, logs = _loco_start(network_interface)
+    if ok:
+        return jsonify({'success': True, 'message': msg, 'logs': logs})
+    return jsonify({'success': False, 'message': msg, 'logs': logs}), 500
 
 def check_and_kill_xiaoye_processes():
     """检查并杀死所有相关进程"""
@@ -2702,48 +3455,63 @@ def gesture_send_key():
 
 @app.route('/api/start_exhibition', methods=['POST'])
 def start_exhibition():
-    """启动一键展览（多站点导航）"""
-    global exhibition_running, exhibition_process
+    """启动一键展览（保留原有 multi_nav_hys 演示路径）"""
+    global exhibition_running, exhibition_process, exhibition_mode
     
     if exhibition_running:
         return jsonify({'success': False, 'message': '展览导航已经在运行中'}), 400
-    
+
+    if not navigation_running:
+        return jsonify({'success': False, 'message': '请先启动导航功能'}), 400
+
     try:
         # 启动前先清理残留进程
         subprocess.run(['pkill', '-9', '-f', 'multi_nav_hys'], capture_output=True)
         subprocess.run(['pkill', '-9', '-f', 'multi_waypoint_nav'], capture_output=True)
         time.sleep(0.5)
         
-        # 设置环境变量
         env = os.environ.copy()
         env['PYTHONPATH'] = f"{os.path.expanduser('~/tang/WK/unitree_sdk2_python')}:{env.get('PYTHONPATH', '')}"
         
-        # 获取网络接口（从请求参数或默认值）
         try:
             data = request.get_json() or {}
-        except:
+        except Exception:
             data = {}
         network_interface = data.get('network_interface', 'eth0')
-        
-        # 启动展览导航脚本
-        exhibition_process = subprocess.Popen(
-            ['python3.9', '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/high_level/multi_nav_hys.py', network_interface],
-            cwd=os.path.expanduser('~/tang/WK/unitree_sdk2_python/example/g1/high_level'),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
-        )
+
+        ok, loco_msg = _ensure_loco_running(network_interface)
+        if not ok:
+            return jsonify({'success': False, 'message': f'运动控制启动失败：{loco_msg}'}), 500
+
+        log_path = os.path.join(EXHIBITION_PATH_DIR, '_legacy_exhibition.log')
+        os.makedirs(EXHIBITION_PATH_DIR, exist_ok=True)
+        with open(log_path, 'a', encoding='utf-8') as logf:
+            logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start_exhibition =====\n")
+            exhibition_process = subprocess.Popen(
+                ['python3.9', '/home/unitree/tang/WK/unitree_sdk2_python/example/g1/high_level/multi_nav_hys.py', network_interface],
+                cwd=os.path.expanduser('~/tang/WK/unitree_sdk2_python/example/g1/high_level'),
+                env=env,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True
+            )
+        exhibition_mode = 'legacy'
         
         print("正在启动一键展览...")
-        time.sleep(3)  # 等待启动
+        time.sleep(3)
         
-        # 检查是否正常启动
-        result = exhibition_process.poll()
+        result = exhibition_process.poll() if exhibition_process is not None else 0
         if result is not None:
-            stdout, stderr = exhibition_process.communicate()
-            error_msg = f"一键展览启动失败，返回码: {result}\nSTDERR: {stderr.decode()}"
+            tail = ''
+            try:
+                with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+                    tail = ''.join(f.readlines()[-20:])
+            except Exception:
+                pass
+            error_msg = f"一键展览启动失败，返回码: {result}\n日志尾部:\n{tail}"
             print(error_msg)
             exhibition_process = None
+            exhibition_mode = None
             return jsonify({'success': False, 'message': error_msg}), 500
         
         exhibition_running = True
@@ -2756,40 +3524,24 @@ def start_exhibition():
     except Exception as e:
         exhibition_running = False
         exhibition_process = None
+        exhibition_mode = None
         return jsonify({'success': False, 'message': f'启动一键展览失败：{str(e)}'}), 500
 
 
 @app.route('/api/stop_exhibition', methods=['POST'])
 def stop_exhibition():
-    """停止一键展览"""
-    global exhibition_running, exhibition_process
+    """停止一键展览 / 导览执行器"""
+    global exhibition_running, exhibition_process, exhibition_mode
     
     if not exhibition_running:
         return jsonify({'success': False, 'message': '展览导航未运行'}), 400
     
     try:
-        # 强力杀死所有相关进程
-        subprocess.run(['pkill', '-9', '-f', 'multi_nav_hys'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'multi_waypoint_nav'], capture_output=True)
-        subprocess.run(['pkill', '-9', '-f', 'python3.9.*multi_nav'], capture_output=True)
-        
-        # 清理进程对象
-        if exhibition_process:
-            try:
-                exhibition_process.kill()
-            except:
-                pass
-            exhibition_process = None
-        
-        # 等待一下确保进程完全终止
-        time.sleep(1)
-        
-        exhibition_running = False
-        socketio.emit('exhibition_status', {
-            'status': 'stopped',
-            'message': '一键展览已停止'
-        })
-        return jsonify({'success': True, 'message': '一键展览已停止'})
+        if exhibition_mode == 'legacy':
+            _stop_legacy_exhibition('一键展览已停止')
+        else:
+            _stop_tour_runner('导览已停止')
+        return jsonify({'success': True, 'message': '展览导航已停止'})
     except Exception as e:
         return jsonify({'success': False, 'message': f'停止一键展览失败：{str(e)}'}), 500
 
@@ -2974,6 +3726,51 @@ def add_waypoint():
         return jsonify({'success': False, 'message': f'添加路径点失败: {str(e)}'}), 500
 
 
+@app.route('/api/exhibition/reposition_waypoint', methods=['POST'])
+def reposition_waypoint():
+    """重录定点：用当前 map->base_link 位姿覆盖指定路径点。"""
+    global current_editing_path, current_editing_path_name, current_editing_path_filename
+    try:
+        data = request.get_json() or {}
+        waypoint_id = int(data.get('id', -1))
+        if waypoint_id < 1 or waypoint_id > len(current_editing_path):
+            return jsonify({'success': False, 'message': f'无效的路径点ID: {waypoint_id}'}), 400
+        pose = _capture_current_pose()
+        idx = waypoint_id - 1
+        wp = current_editing_path[idx]
+        wp['x'] = pose['x']
+        wp['y'] = pose['y']
+        wp['yaw'] = pose['yaw']
+        socketio.emit('waypoint_updated', {
+            'waypoint': wp,
+            'message': f'已用当前位置重录第 {waypoint_id} 个路径点'
+        })
+        saved_file = None
+        if data.get('save'):
+            filename = os.path.basename(data.get('filename') or current_editing_path_filename or '')
+            if not filename:
+                return jsonify({'success': False, 'message': '未关联路径文件，无法自动保存'}), 400
+            name = data.get('path_name') or current_editing_path_name or os.path.splitext(filename)[0]
+            saved_file, path_data = _save_exhibition_path_file(filename, name, current_editing_path)
+            current_editing_path_name = path_data.get('name', name)
+            current_editing_path_filename = filename
+            socketio.emit('path_saved', {
+                'name': current_editing_path_name,
+                'file': saved_file,
+                'message': f'重录已保存到路径 "{current_editing_path_name}"'
+            })
+        return jsonify({
+            'success': True,
+            'message': f'已用当前位置重录第 {waypoint_id} 个路径点: ({pose["x"]:.3f}, {pose["y"]:.3f})',
+            'waypoint': wp,
+            'saved_file': saved_file,
+        })
+    except RuntimeError as e:
+        return jsonify({'success': False, 'message': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'message': f'重录路径点失败: {str(e)}'}), 500
+
+
 @app.route('/api/exhibition/update_waypoint', methods=['POST'])
 def update_waypoint():
     """更新指定路径点的信息"""
@@ -3086,7 +3883,8 @@ def clear_current_path():
 
 @app.route('/api/exhibition/save_path', methods=['POST'])
 def save_exhibition_path():
-    """保存当前编辑的路径到文件"""
+    """保存当前编辑的路径到文件（附带地图元数据）。"""
+    global current_editing_path_name, current_editing_path_filename
     import re
     try:
         data = request.get_json() or {}
@@ -3098,25 +3896,17 @@ def save_exhibition_path():
         if not current_editing_path:
             return jsonify({'success': False, 'message': '当前路径为空，请先添加路径点'}), 400
         
-        os.makedirs(EXHIBITION_PATH_DIR, exist_ok=True)
-        
         safe_name = re.sub(r'[^\w\u4e00-\u9fff\-]', '_', path_name)
-        file_path = os.path.join(EXHIBITION_PATH_DIR, f'{safe_name}.json')
-        
-        path_data = {
-            'name': path_name,
-            'created_time': time.strftime('%Y-%m-%d %H:%M:%S'),
-            'updated_time': time.strftime('%Y-%m-%d %H:%M:%S'),
-            'waypoints': current_editing_path,
-            'total_waypoints': len(current_editing_path)
-        }
-        
-        with open(file_path, 'w', encoding='utf-8') as f:
-            json.dump(path_data, f, ensure_ascii=False, indent=2)
+        filename = f'{safe_name}.json'
+        file_path, path_data = _save_exhibition_path_file(filename, path_name, current_editing_path)
+        current_editing_path_name = path_data['name']
+        current_editing_path_filename = filename
         
         socketio.emit('path_saved', {
             'name': path_name,
+            'filename': filename,
             'file': file_path,
+            'map_name': path_data.get('map_name'),
             'total_waypoints': len(current_editing_path),
             'message': f'路径 "{path_name}" 已保存，共 {len(current_editing_path)} 个站点'
         })
@@ -3125,6 +3915,8 @@ def save_exhibition_path():
             'success': True,
             'message': f'路径 "{path_name}" 已保存成功',
             'file_path': file_path,
+            'filename': filename,
+            'map_name': path_data.get('map_name'),
             'total_waypoints': len(current_editing_path)
         })
         
@@ -3140,7 +3932,7 @@ def list_exhibition_paths():
         
         if os.path.exists(EXHIBITION_PATH_DIR):
             for file in sorted(os.listdir(EXHIBITION_PATH_DIR)):
-                if file.endswith('.json'):
+                if file.endswith('.json') and not file.startswith('_'):
                     file_path = os.path.join(EXHIBITION_PATH_DIR, file)
                     try:
                         with open(file_path, 'r', encoding='utf-8') as f:
@@ -3153,6 +3945,9 @@ def list_exhibition_paths():
                                 'total_waypoints': len(data.get('waypoints', [])),
                                 'created_time': data.get('created_time', ''),
                                 'updated_time': data.get('updated_time', ''),
+                                'map_name': data.get('map_name'),
+                                'map_matches': (not data.get('map_name') or not selected_map
+                                                or data.get('map_name') == selected_map),
                                 'modified_time': file_stat.st_mtime
                             })
                     except Exception as e:
@@ -3173,17 +3968,16 @@ def list_exhibition_paths():
 @app.route('/api/exhibition/load_path', methods=['POST'])
 def load_exhibition_path():
     """加载已保存的路径到编辑器"""
-    global current_editing_path
+    global current_editing_path, current_editing_path_name, current_editing_path_filename
     
     try:
         data = request.get_json() or {}
-        filename = data.get('filename', '')
+        filename = os.path.basename(data.get('filename', ''))
         
-        if not filename:
+        if not filename or filename.startswith('_'):
             return jsonify({'success': False, 'message': '请选择要加载的路径'}), 400
         
-        file_path = os.path.join(EXHIBITION_PATH_DIR, filename)
-        
+        file_path = os.path.join(EXHIBITION_PATH_DIR, filename)        
         if not os.path.exists(file_path):
             return jsonify({'success': False, 'message': f'路径文件不存在: {filename}'}), 400
         
@@ -3191,21 +3985,30 @@ def load_exhibition_path():
             path_data = json.load(f)
         
         current_editing_path = path_data.get('waypoints', [])
+        current_editing_path_name = path_data.get('name', os.path.splitext(filename)[0])
+        current_editing_path_filename = filename
         
         for i, wp in enumerate(current_editing_path):
             wp['id'] = i + 1
         
+        mismatch = _path_map_mismatch(path_data)
         socketio.emit('path_loaded', {
-            'name': path_data.get('name', filename),
+            'name': current_editing_path_name,
+            'filename': filename,
+            'map_name': path_data.get('map_name'),
+            'map_mismatch': mismatch,
             'waypoints': current_editing_path,
             'total': len(current_editing_path),
-            'message': f'已加载路径 "{path_data.get("name", filename)}"，共 {len(current_editing_path)} 个站点'
+            'message': f'已加载路径 "{current_editing_path_name}"，共 {len(current_editing_path)} 个站点'
         })
         
         return jsonify({
             'success': True,
             'message': f'已加载路径，共 {len(current_editing_path)} 个站点',
-            'path_name': path_data.get('name', filename),
+            'path_name': current_editing_path_name,
+            'filename': filename,
+            'map_name': path_data.get('map_name'),
+            'map_mismatch': mismatch,
             'waypoints': current_editing_path,
             'total': len(current_editing_path)
         })
@@ -3217,11 +4020,12 @@ def load_exhibition_path():
 @app.route('/api/exhibition/delete_path', methods=['POST'])
 def delete_exhibition_path():
     """删除已保存的路径文件"""
+    global current_editing_path_name, current_editing_path_filename
     try:
         data = request.get_json() or {}
-        filename = data.get('filename', '')
+        filename = os.path.basename(data.get('filename', ''))
         
-        if not filename:
+        if not filename or filename.startswith('_'):
             return jsonify({'success': False, 'message': '请选择要删除的路径'}), 400
         
         file_path = os.path.join(EXHIBITION_PATH_DIR, filename)
@@ -3230,6 +4034,9 @@ def delete_exhibition_path():
             return jsonify({'success': False, 'message': f'路径文件不存在: {filename}'}), 400
         
         os.remove(file_path)
+        if filename == current_editing_path_filename:
+            current_editing_path_filename = None
+            current_editing_path_name = None
         
         socketio.emit('path_deleted', {
             'filename': filename,
@@ -3247,161 +4054,246 @@ def delete_exhibition_path():
 
 @app.route('/api/exhibition/run_saved_path', methods=['POST'])
 def run_saved_path():
-    """执行已保存的展览路径（生成临时脚本并运行）"""
-    global exhibition_running, exhibition_process
-    
+    """执行已保存路径：启动常驻导览执行器（scan 风格状态机）。"""
+    global exhibition_running, exhibition_process, exhibition_mode, tour_status_cache, tour_log_handle
+
     if exhibition_running:
         return jsonify({'success': False, 'message': '展览导航已经在运行中'}), 400
-    
+    if not navigation_running:
+        return jsonify({'success': False, 'message': '请先启动导航功能'}), 400
+
     try:
         data = request.get_json() or {}
-        filename = data.get('filename', '')
+        filename = os.path.basename(data.get('filename', ''))
         network_interface = data.get('network_interface', 'eth0')
-        
-        if not filename:
+
+        if not filename or filename.startswith('_'):
             return jsonify({'success': False, 'message': '请选择要执行的路径'}), 400
-        
+
         file_path = os.path.join(EXHIBITION_PATH_DIR, filename)
-        
         if not os.path.exists(file_path):
             return jsonify({'success': False, 'message': f'路径文件不存在: {filename}'}), 400
-        
+
         with open(file_path, 'r', encoding='utf-8') as f:
             path_data = json.load(f)
-        
-        waypoints = path_data.get('waypoints', [])
-        
+
+        waypoints = _normalize_waypoints(path_data.get('waypoints', []))
         if not waypoints:
-            return jsonify({'success': False, 'message': '路径中没有站点'}), 400
-        
-        temp_script_path = os.path.join(EXHIBITION_PATH_DIR, '_temp_run_script.py')
-        
-        script_content = generate_navigation_script(waypoints, network_interface)
-        
-        with open(temp_script_path, 'w', encoding='utf-8') as f:
-            f.write(script_content)
-        
-        subprocess.run(['pkill', '-9', '-f', '_temp_run_script'], capture_output=True)
-        time.sleep(0.5)
-        
+            return jsonify({'success': False, 'message': '路径中没有有效站点'}), 400
+
+        mismatch = _path_map_mismatch(path_data)
+        if mismatch and not bool(data.get('force')):
+            return jsonify({
+                'success': False,
+                'message': f'{mismatch}。如确认继续，请传 force=true。',
+                'map_mismatch': mismatch
+            }), 409
+
+        repeat_count = int(data.get('repeat_count', 1))
+        if repeat_count < 0:
+            repeat_count = 1
+        repeat_interval = max(0.0, float(data.get('repeat_interval', 10.0)))
+        max_speed = float(data.get('max_speed', 0.0) or 0.0)
+        dry_run = bool(data.get('dry_run', False))
+
+        ok, loco_msg = (True, '模拟执行不启动运控') if dry_run else _ensure_loco_running(network_interface)
+        if not ok:
+            return jsonify({'success': False, 'message': f'运动控制启动失败：{loco_msg}'}), 500
+
+        os.makedirs(EXHIBITION_PATH_DIR, exist_ok=True)
+        subprocess.run(['pkill', '-9', '-f', 'exhibition_tour_runner.py'], capture_output=True)
+        time.sleep(0.3)
+        try:
+            os.remove(TOUR_STATUS_FILE)
+        except OSError:
+            pass
+
+        payload = {
+            'waypoints': waypoints,
+            'options': {
+                'repeat_count': repeat_count,
+                'repeat_interval': repeat_interval,
+                'max_speed': max_speed,
+                'scan_safety': False,
+            },
+            'dry_run': dry_run,
+        }
+        if _tour_write_cmd('start', payload) is None:
+            return jsonify({'success': False, 'message': '写入导览命令失败'}), 500
+
         env = os.environ.copy()
         env['PYTHONPATH'] = f"{os.path.expanduser('~/tang/WK/unitree_sdk2_python')}:{env.get('PYTHONPATH', '')}"
-        
+        env['PYTHONUNBUFFERED'] = '1'
+
+        if tour_log_handle:
+            try:
+                tour_log_handle.close()
+            except Exception:
+                pass
+        tour_log_handle = open(TOUR_LOG_FILE, 'a', encoding='utf-8')
+        tour_log_handle.write(
+            f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} run_saved_path "
+            f"file={filename} repeat={repeat_count} interval={repeat_interval} "
+            f"dry_run={dry_run} =====\n"
+        )
+        tour_log_handle.flush()
+
+        args = [
+            'python3.9', '-u', TOUR_RUNNER_SCRIPT,
+            network_interface,
+            '--cmd-file', TOUR_CMD_FILE,
+            '--status-file', TOUR_STATUS_FILE,
+        ]
+        if dry_run:
+            args.append('--dry-run')
+
         exhibition_process = subprocess.Popen(
-            ['python3.9', temp_script_path],
+            args,
             cwd=os.path.expanduser('~/tang/WK/unitree_sdk2_python/example/g1/high_level'),
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
+            stdout=tour_log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        
-        print(f"正在执行展览路径: {filename} ({len(waypoints)} 个站点)...")
-        time.sleep(3)
-        
-        result = exhibition_process.poll()
-        if result is not None:
-            stdout, stderr = exhibition_process.communicate()
-            error_msg = f"展览路径执行失败，返回码: {result}\nSTDERR: {stderr.decode()}"
-            print(error_msg)
-            exhibition_process = None
-            return jsonify({'success': False, 'message': error_msg}), 500
-        
+        exhibition_mode = 'runner'
         exhibition_running = True
+        tour_status_cache = {}
+
+        deadline = time.time() + 6.0
+        status = None
+        while time.time() < deadline:
+            if exhibition_process is None or exhibition_process.poll() is not None:
+                break
+            status = _tour_read_status()
+            if status:
+                break
+            time.sleep(0.3)
+
+        if exhibition_process is None or exhibition_process.poll() is not None:
+            tail = ''
+            try:
+                with open(TOUR_LOG_FILE, 'r', encoding='utf-8', errors='replace') as f:
+                    tail = ''.join(f.readlines()[-25:])
+            except Exception:
+                pass
+            exhibition_running = False
+            exhibition_mode = None
+            exhibition_process = None
+            return jsonify({
+                'success': False,
+                'message': f'导览执行器启动失败\n日志尾部:\n{tail}'
+            }), 500
+
+        if (status or {}).get('state') == 'error':
+            msg = (status or {}).get('message', '导览执行器初始化失败')
+            _stop_tour_runner('导览启动失败', graceful_wait=0.5)
+            return jsonify({'success': False, 'message': msg}), 500
+
+        path_name = path_data.get('name', filename)
         socketio.emit('exhibition_status', {
             'status': 'started',
-            'message': f'正在执行展览路径 "{path_data.get("name", filename)}"，共 {len(waypoints)} 个站点'
+            'message': f'正在执行路径 "{path_name}"，共 {len(waypoints)} 个站点'
+                       + (f'，循环 {repeat_count} 次' if repeat_count != 1 else '')
+                       + ('（模拟执行，不移动）' if dry_run else ''),
+            'path_name': path_name,
+            'repeat_count': repeat_count,
+            'dry_run': dry_run,
         })
         return jsonify({
             'success': True,
-            'message': f'展览路径执行中，共 {len(waypoints)} 个站点',
-            'path_name': path_data.get('name', filename)
+            'message': f'导览已启动，共 {len(waypoints)} 个站点',
+            'path_name': path_name,
+            'repeat_count': repeat_count,
+            'repeat_interval': repeat_interval,
+            'dry_run': dry_run,
+            'state': (status or {}).get('state', 'starting'),
         })
-        
+
     except Exception as e:
+        if exhibition_process is not None and exhibition_process.poll() is None:
+            try:
+                exhibition_process.kill()
+            except Exception:
+                pass
         exhibition_running = False
         exhibition_process = None
+        exhibition_mode = None
         return jsonify({'success': False, 'message': f'执行展览路径失败: {str(e)}'}), 500
+
+
+def _wait_tour_state(target_states, timeout=0.8):
+    """等待执行器状态落到目标集合，让暂停/继续接口返回即确定。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        status = _tour_read_status() or {}
+        if status.get('state') in target_states:
+            return status
+        time.sleep(0.1)
+    return _tour_read_status() or {}
+
+
+@app.route('/api/exhibition/pause_running_path', methods=['POST'])
+def pause_running_path():
+    if not _tour_runner_active():
+        return jsonify({'success': False, 'message': '当前没有可暂停的导览'}), 400
+    _tour_write_cmd('pause')
+    _wait_tour_state({'paused', 'paused_localization'}, timeout=0.8)
+    socketio.emit('exhibition_status', {'status': 'paused', 'message': '导览已暂停'})
+    return jsonify({'success': True, 'message': '导览已暂停'})
+
+
+@app.route('/api/exhibition/resume_running_path', methods=['POST'])
+def resume_running_path():
+    if not _tour_runner_active():
+        return jsonify({'success': False, 'message': '当前没有可继续的导览'}), 400
+    _tour_write_cmd('resume')
+    _wait_tour_state({'traveling', 'turning', 'acting', 'waiting_interval', 'recovering'}, timeout=0.8)
+    socketio.emit('exhibition_status', {'status': 'resumed', 'message': '导览已继续'})
+    return jsonify({'success': True, 'message': '导览已继续'})
+
+
+@app.route('/api/exhibition/skip_current', methods=['POST'])
+def skip_current():
+    if not _tour_runner_active():
+        return jsonify({'success': False, 'message': '当前没有正在执行的导览'}), 400
+    _tour_write_cmd('skip')
+    socketio.emit('exhibition_status', {'status': 'skipped', 'message': '已请求跳过当前站点/讲解'})
+    return jsonify({'success': True, 'message': '已请求跳过当前站点/讲解'})
+
+
+@app.route('/api/exhibition/tour_status', methods=['GET'])
+def tour_status():
+    status = _tour_read_status() or tour_status_cache
+    return jsonify({
+        'success': True,
+        'active': _tour_runner_active(),
+        'mode': exhibition_mode,
+        'status': status,
+    })
 
 
 @app.route('/api/exhibition/stop_running_path', methods=['POST'])
 def stop_running_path():
-    """中断/停止正在执行的展览路径"""
-    global exhibition_running, exhibition_process
-    
+    """中断/停止正在执行的展览路径（优雅停止，不杀导航栈）。"""
     if not exhibition_running:
         return jsonify({'success': False, 'message': '当前没有正在执行的展览路径'}), 400
-    
+
     try:
         print("[EXHIBITION] 正在中断展览路径执行...")
-        
-        if exhibition_process and exhibition_process.poll() is None:
-            print(f"[EXHIBITION] 终止进程 PID: {exhibition_process.pid}")
-            
-            try:
-                exhibition_process.terminate()
-                time.sleep(0.5)
-                
-                if exhibition_process.poll() is None:
-                    print("[EXHIBITION] terminate未生效，使用kill")
-                    exhibition_process.kill()
-                    time.sleep(0.5)
-                    
-                    if exhibition_process.poll() is None:
-                        print("[EXHIBITION] kill未生效，使用pkill强制终止")
-                        subprocess.run(['pkill', '-9', '-f', '_temp_run_script'], capture_output=True)
-                        time.sleep(0.3)
-            except Exception as term_err:
-                print(f"[EXHIBITION] 终止进程异常: {term_err}")
-                subprocess.run(['pkill', '-9', '-f', '_temp_run_script'], capture_output=True)
-        
-        stdout, stderr = exhibition_process.communicate(timeout=2) if exhibition_process else (b'', b'')
-        
-        exhibition_running = False
-        old_process = exhibition_process
-        exhibition_process = None
-        
-        socketio.emit('exhibition_status', {
-            'status': 'stopped',
-            'message': '✅ 展览路径已成功中断/停止',
-            'user_initiated': True
-        })
-        
-        print("[EXHIBITION] ✅ 展览路径已成功中断/停止")
-        
+        if exhibition_mode == 'legacy':
+            _stop_legacy_exhibition('展览路径已中断/停止')
+        else:
+            _stop_tour_runner('✅ 展览路径已成功中断/停止')
         return jsonify({
             'success': True,
-            'message': '✅ 展览路径已成功中断/停止',
+            'message': '✅ 展览路径已成功中断/停止（导航栈保持运行）',
             'stopped_by_user': True
         })
-        
-    except subprocess.TimeoutExpired:
-        exhibition_running = False
-        exhibition_process = None
-        subprocess.run(['pkill', '-9', '-f', '_temp_run_script'], capture_output=True)
-        
-        socketio.emit('exhibition_status', {
-            'status': 'stopped',
-            'message': '⚠️ 展览路径已强制停止（进程无响应）',
-            'user_initiated': True
-        })
-        
-        return jsonify({
-            'success': True,
-            'message': '⚠️ 展览路径已强制停止'
-        })
-        
     except Exception as e:
-        exhibition_running = False
-        exhibition_process = None
-        
         print(f"[EXHIBITION] 中断路径失败: {str(e)}")
         import traceback
         traceback.print_exc()
-        
-        return jsonify({
-            'success': False,
-            'message': f'中断路径失败: {str(e)}'
-        }), 500
+        return jsonify({'success': False, 'message': f'中断路径失败: {str(e)}'}), 500
 
 
 def generate_navigation_script(waypoints, network_interface):

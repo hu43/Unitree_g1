@@ -1490,6 +1490,7 @@
 
                             <div style="display: flex; gap: 8px;">
                                 <button class="btn btn-success" onclick="saveWaypointEdit()" style="flex: 1; padding: 8px; font-size: 0.85em;">💾 保存修改</button>
+                                <button class="btn btn-primary" onclick="repositionCurrentWaypoint()" style="flex: 1; padding: 8px; font-size: 0.85em;" id="repositionCurrentBtn">📍 用当前位置重录</button>
                                 <button class="btn btn-danger" onclick="deleteCurrentWaypoint()" style="padding: 8px; font-size: 0.85em;">🗑️ 删除</button>
                             </div>
                         </div>
@@ -1514,7 +1515,41 @@
                         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
                             <button class="btn btn-primary" onclick="loadSavedPathsList()" style="padding: 6px 12px; font-size: 0.8em;">🔄 刷新列表</button>
                             <button class="btn btn-purple" onclick="executeSavedPath()" id="executePathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">▶️ 执行选中路径</button>
-                            <button class="btn btn-danger" onclick="stopRunningPath()" id="stopPathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">⏹️ 中断执行</button>
+                            <button class="btn btn-danger" onclick="stopRunningPath()" id="stopPathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">⏹️ 停止执行</button>
+                        </div>
+
+                        <!-- 执行参数：次数/间隔/限速/模拟 -->
+                        <div style="margin-top: 10px; padding: 10px; background: white; border-radius: 8px; border: 1px solid #bbf7d0;">
+                            <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px;">
+                                <div>
+                                    <label style="font-size: 0.75em; color: #666; font-weight: bold; display: block;">执行次数（0=无限）</label>
+                                    <input type="number" id="repeatCountInput" min="0" step="1" value="1" style="width: 100%; padding: 5px; border: 1px solid #ddd; border-radius: 4px;">
+                                </div>
+                                <div>
+                                    <label style="font-size: 0.75em; color: #666; font-weight: bold; display: block;">圈间隔（秒）</label>
+                                    <input type="number" id="repeatIntervalInput" min="0" step="1" value="10" style="width: 100%; padding: 5px; border: 1px solid #ddd; border-radius: 4px;">
+                                </div>
+                                <div>
+                                    <label style="font-size: 0.75em; color: #666; font-weight: bold; display: block;">限速（m/s）</label>
+                                    <input type="number" id="maxSpeedInput" min="0.1" max="1.0" step="0.1" value="0.5" style="width: 100%; padding: 5px; border: 1px solid #ddd; border-radius: 4px;">
+                                </div>
+                            </div>
+                            <label style="font-size: 0.78em; color: #666; display: flex; align-items: center; gap: 6px;">
+                                <input type="checkbox" id="dryRunCheckbox">
+                                模拟执行（不移动机器人，仅验证状态机与界面）
+                            </label>
+                            <div id="tourProgressBox" style="display: none; margin-top: 8px; padding: 8px; background: #f8fafc; border-radius: 6px;">
+                                <div id="tourStateText" style="font-size: 0.8em; color: #334155; font-weight: bold;">等待导览</div>
+                                <div style="height: 8px; background: #e2e8f0; border-radius: 4px; overflow: hidden; margin: 6px 0;">
+                                    <div id="tourProgressBar" style="height: 100%; width: 0%; background: linear-gradient(90deg, #22c55e, #16a34a); transition: width 0.3s;"></div>
+                                </div>
+                                <div id="tourDetailText" style="font-size: 0.75em; color: #64748b;"></div>
+                            </div>
+                            <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+                                <button class="btn btn-warning" onclick="pauseRunningPath()" id="pausePathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">⏸️ 暂停</button>
+                                <button class="btn btn-success" onclick="resumeRunningPath()" id="resumePathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">▶️ 继续</button>
+                                <button class="btn btn-info" onclick="skipCurrentStep()" id="skipPathBtn" disabled style="padding: 6px 12px; font-size: 0.8em;">⏭️ 跳过讲解</button>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -1643,6 +1678,7 @@
 
                 // 虚拟遥控器：连接成功后自动初始化
                 vrInitSocketEvents(socket);
+                registerTourSocketEvents(socket);
                 setTimeout(function() { vrAutoInit(); }, 500);
             });
 
@@ -1692,7 +1728,7 @@
             socket.on('exhibition_status', function(data) {
                 if (data.status === 'started') {
                     updateExhibitionStatus(true);
-                } else if (data.status === 'stopped') {
+                } else if (['stopped', 'completed', 'error'].includes(data.status)) {
                     updateExhibitionStatus(false);
                 }
             });
@@ -2798,239 +2834,6 @@
             }
         }
 
-        // ========== 展览与巡逻功能模块 ==========
-
-        let recordedPoints = [];
-        let currentPosition = { x: 0, y: 0, yaw: 0 };
-
-        // 获取 G1 当前位置
-        async function getCurrentPosition() {
-            try {
-                const getPosBtn = document.getElementById('getPosBtn');
-                getPosBtn.disabled = true;
-                getPosBtn.textContent = '⏳ 获取中...';
-
-                const response = await fetch('/api/get_current_position', {
-                    method: 'GET',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    currentPosition = {
-                        x: result.position.x,
-                        y: result.position.y,
-                        yaw: result.position.yaw
-                    };
-
-                    document.getElementById('currentPosX').textContent = currentPosition.x.toFixed(3);
-                    document.getElementById('currentPosY').textContent = currentPosition.y.toFixed(3);
-                    document.getElementById('currentPosYaw').textContent = currentPosition.yaw.toFixed(4) + ' rad';
-
-                    const now = new Date();
-                    document.getElementById('lastPosUpdateTime').textContent =
-                        now.getHours().toString().padStart(2, '0') + ':' +
-                        now.getMinutes().toString().padStart(2, '0') + ':' +
-                        now.getSeconds().toString().padStart(2, '0');
-
-                    addLog(`获取位置成功：X=${currentPosition.x.toFixed(3)}, Y=${currentPosition.y.toFixed(3)}, Yaw=${currentPosition.yaw.toFixed(4)} rad`, 'success');
-                } else {
-                    addLog(`获取位置失败：${result.message}`, 'error');
-                }
-            } catch (error) {
-                addLog(`获取位置异常：${error.message}`, 'error');
-            } finally {
-                const getPosBtn = document.getElementById('getPosBtn');
-                getPosBtn.disabled = false;
-                getPosBtn.textContent = '🔄 获取位置';
-            }
-        }
-
-        // 一键记录当前位置
-        async function recordCurrentPosition() {
-            try {
-                if (currentPosition.x === 0 && currentPosition.y === 0) {
-                    addLog('请先获取当前位置', 'warning');
-                    return;
-                }
-
-                const recordPosBtn = document.getElementById('recordPosBtn');
-                recordPosBtn.disabled = true;
-                recordPosBtn.textContent = '⏳ 记录中...';
-
-                const response = await fetch('/api/record_position', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        x: currentPosition.x,
-                        y: currentPosition.y,
-                        yaw: currentPosition.yaw,
-                        name: `点位${recordedPoints.length + 1}`
-                    })
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    recordedPoints.push(result.point);
-                    updateRecordedPointsList();
-                    addLog(`记录位置成功：${result.point.name} (${result.point.x.toFixed(3)}, ${result.point.y.toFixed(3)})`, 'success');
-
-                    document.getElementById('exportPointsBtn').disabled = false;
-                    if (recordedPoints.length >= 2) {
-                        document.getElementById('startPatrolBtn').disabled = false;
-                    }
-                } else {
-                    addLog(`记录位置失败：${result.message}`, 'error');
-                }
-            } catch (error) {
-                addLog(`记录位置异常：${error.message}`, 'error');
-            } finally {
-                const recordPosBtn = document.getElementById('recordPosBtn');
-                recordPosBtn.disabled = false;
-                recordPosBtn.textContent = '📌 一键记录此位置';
-            }
-        }
-
-        // 更新已记录点位列表显示
-        function updateRecordedPointsList() {
-            const listContainer = document.getElementById('recordedPointsList');
-            const countDisplay = document.getElementById('recordedPointsCount');
-
-            countDisplay.textContent = recordedPoints.length;
-
-            if (recordedPoints.length === 0) {
-                listContainer.innerHTML = `
-                    <p style="color: #888; font-size: 0.9em; text-align: center; padding: 20px;">
-                        暂无记录，点击上方按钮记录当前位置
-                    </p>
-                `;
-                return;
-            }
-
-            let html = '<div style="display: flex; flex-direction: column; gap: 8px;">';
-            recordedPoints.forEach((point, index) => {
-                html += `
-                    <div style="background: white; padding: 12px; border-radius: 8px; border-left: 4px solid #4ade80; display: flex; justify-content: space-between; align-items: center;">
-                        <div>
-                            <strong style="color: #166534;">#${index + 1} ${point.name}</strong>
-                            <div style="color: #666; font-size: 0.9em; font-family: monospace; margin-top: 4px;">
-                                X: ${point.x.toFixed(3)} | Y: ${point.y.toFixed(3)} | Yaw: ${(point.yaw * 180 / Math.PI).toFixed(2)}°
-                            </div>
-                            <div style="color: #888; font-size: 0.8em; margin-top: 2px;">
-                                ${new Date(point.timestamp * 1000).toLocaleString('zh-CN')}
-                            </div>
-                        </div>
-                        <button class="btn btn-danger" onclick="deleteRecordedPoint(${index})" style="padding: 5px 10px; font-size: 0.8em;">
-                            🗑️ 删除
-                        </button>
-                    </div>
-                `;
-            });
-            html += '</div>';
-
-            listContainer.innerHTML = html;
-        }
-
-        // 删除单个记录点
-        async function deleteRecordedPoint(index) {
-            try {
-                const response = await fetch('/api/delete_recorded_point', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ index: index })
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    recordedPoints.splice(index, 1);
-                    updateRecordedPointsList();
-                    addLog(`已删除点位 #${index + 1}`, 'info');
-
-                    if (recordedPoints.length === 0) {
-                        document.getElementById('exportPointsBtn').disabled = true;
-                        document.getElementById('startPatrolBtn').disabled = true;
-                    } else if (recordedPoints.length < 2) {
-                        document.getElementById('startPatrolBtn').disabled = true;
-                    }
-                } else {
-                    addLog(`删除失败：${result.message}`, 'error');
-                }
-            } catch (error) {
-                addLog(`删除异常：${error.message}`, 'error');
-            }
-        }
-
-        // 清空所有记录点
-        async function clearAllRecordedPoints() {
-            if (!confirm('确定要清空所有已记录的巡逻点吗？')) {
-                return;
-            }
-
-            try {
-                const response = await fetch('/api/clear_all_points', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    recordedPoints = [];
-                    updateRecordedPointsList();
-                    document.getElementById('exportPointsBtn').disabled = true;
-                    document.getElementById('startPatrolBtn').disabled = true;
-                    addLog('已清空所有巡逻点', 'warning');
-                } else {
-                    addLog(`清空失败：${result.message}`, 'error');
-                }
-            } catch (error) {
-                addLog(`清空异常：${error.message}`, 'error');
-            }
-        }
-
-        // 导出点位数据
-        async function exportRecordedPoints() {
-            try {
-                const response = await fetch('/api/export_points', {
-                    method: 'GET',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-
-                const result = await response.json();
-
-                if (result.success) {
-                    const dataStr = JSON.stringify(recordedPoints, null, 2);
-                    const blob = new Blob([dataStr], { type: 'application/json' });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement('a');
-                    a.href = url;
-                    a.download = `patrol_points_${new Date().toISOString().slice(0, 19).replace(/[:-]/g, '')}.json`;
-                    a.click();
-                    URL.revokeObjectURL(url);
-
-                    addLog(`已导出 ${recordedPoints.length} 个巡逻点到文件`, 'success');
-                } else {
-                    addLog(`导出失败：${result.message}`, 'error');
-                }
-            } catch (error) {
-                addLog(`导出异常：${error.message}`, 'error');
-            }
-        }
-
-        // 开始巡逻模式（预留接口）
-        async function startPatrolMode() {
-            if (recordedPoints.length < 2) {
-                addLog('至少需要 2 个巡逻点才能开始巡逻', 'warning');
-                return;
-            }
-
-            addLog('🚀 巡逻功能开发中，敬请期待！', 'info');
-            alert('自动巡逻功能正在开发中，即将推出！\n\n当前已记录 ' + recordedPoints.length + ' 个巡逻点。');
-        }
-
         // 停止当前 RViz 操作（导航或建图）
         function stopCurrentRvizOperation() {
             const navStatus = document.getElementById('navigationStatus').textContent;
@@ -3340,6 +3143,7 @@
         // ========== 展览与巡逻路径管理 ==========
         
         let currentWaypoints = [];
+        let currentEditingPathFile = null;
         let selectedWaypointId = null;
         let selectedSavedPath = null;
         let sayTextCount = 1;
@@ -3439,6 +3243,48 @@
             }
         }
 
+        // ===== 重录定点（对应 Go2 的 reposition）=====
+        async function doRepositionWaypoint(id, save) {
+            try {
+                const response = await fetch('/api/exhibition/reposition_waypoint', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        id: id,
+                        save: save,
+                        filename: currentEditingPathFile || selectedSavedPath || null
+                    })
+                });
+                const data = await response.json();
+                if (data.success) {
+                    const idx = currentWaypoints.findIndex(wp => wp.id === id);
+                    if (idx >= 0) currentWaypoints[idx] = data.waypoint;
+                    updateWaypointsList();
+                    if (selectedWaypointId === id) selectWaypointForEdit(id);
+                    addLog(data.message, 'success');
+                } else {
+                    addLog(`重录失败: ${data.message}`, 'error');
+                }
+            } catch (error) {
+                addLog(`重录异常: ${error.message}`, 'error');
+            }
+        }
+
+        async function repositionWaypointById(id) {
+            if (!confirm(`确定用当前位置重录路径点 #${id} 吗？\n请先把机器人移动到目标位置并确认定位正常。`)) return;
+            const save = !!currentEditingPathFile;
+            await doRepositionWaypoint(id, save);
+            if (!save) addLog('已更新当前编辑路径（未关联已保存文件，未落盘）', 'warning');
+        }
+
+        async function repositionCurrentWaypoint() {
+            if (!selectedWaypointId) {
+                addLog('请先在左侧选择一个路径点', 'warning');
+                return;
+            }
+            await repositionWaypointById(selectedWaypointId);
+        }
+
         // 显示手动添加对话框
         function showManualAddDialog() {
             const x = prompt('请输入 X 坐标:', '0.0');
@@ -3521,7 +3367,10 @@
                             <span style="color: #666; font-family: monospace; font-size: 0.85em;">(${wp.x.toFixed(2)}, ${wp.y.toFixed(2)})</span>
                             <span style="background: #fef3c7; padding: 2px 6px; border-radius: 3px; font-size: 0.75em; color: #d97706; margin-left: 5px;">${taskLabel}</span>
                         </div>
-                        <button onclick="event.stopPropagation(); deleteWaypointById(${wp.id})" style="background: #fee2e2; border: none; padding: 3px 8px; border-radius: 4px; color: #dc2626; cursor: pointer; font-size: 0.75em;">删除</button>
+                        <div style="display: flex; gap: 5px;">
+                            <button onclick="event.stopPropagation(); repositionWaypointById(${wp.id})" style="background: #dbeafe; border: none; padding: 3px 8px; border-radius: 4px; color: #2563eb; cursor: pointer; font-size: 0.75em;">重录</button>
+                            <button onclick="event.stopPropagation(); deleteWaypointById(${wp.id})" style="background: #fee2e2; border: none; padding: 3px 8px; border-radius: 4px; color: #dc2626; cursor: pointer; font-size: 0.75em;">删除</button>
+                        </div>
                     </div>
                     <div style="color: #888; font-size: 0.8em; margin-top: 5px;">🎤 ${previewText}</div>
                 `;
@@ -3716,6 +3565,7 @@
                 
                 if (data.success) {
                     currentWaypoints = [];
+                    currentEditingPathFile = null;
                     selectedWaypointId = null;
                     document.getElementById('editingPointId').textContent = '未选择';
                     document.getElementById('pointEditor').style.display = 'none';
@@ -3757,6 +3607,10 @@
                 
                 if (data.success) {
                     addLog(data.message, 'success');
+                    if (data.filename) {
+                        currentEditingPathFile = data.filename;
+                        selectedSavedPath = data.filename;
+                    }
                     nameInput.value = '';
                     loadSavedPathsList();
                 } else {
@@ -3808,6 +3662,7 @@
                         <div>
                             <strong style="color: #16a34a;">📁 ${path.name}</strong>
                             <span style="color: #888; font-size: 0.8em; margin-left: 8px;">(${path.total_waypoints}个站点)</span>
+                            ${path.map_name ? `<span style="background:${path.map_matches === false ? '#fee2e2' : '#e0f2fe'}; color:${path.map_matches === false ? '#dc2626' : '#0369a1'}; padding:2px 6px; border-radius:3px; font-size:0.72em; margin-left:6px;">地图: ${path.map_name}${path.map_matches === false ? ' ⚠️不匹配当前地图' : ''}</span>` : ''}
                         </div>
                         <div style="display: flex; gap: 5px;">
                             <button onclick="event.stopPropagation(); loadPathToEditor('${path.filename}')" style="background: #dbeafe; border: none; padding: 3px 8px; border-radius: 4px; color: #2563eb; cursor: pointer; font-size: 0.75em;">加载</button>
@@ -3845,12 +3700,18 @@
                 
                 if (data.success) {
                     currentWaypoints = data.waypoints;
+                    currentEditingPathFile = filename;
+                    selectedSavedPath = filename;
                     selectedWaypointId = null;
                     document.getElementById('editingPointId').textContent = '未选择';
                     document.getElementById('pointEditor').style.display = 'none';
                     document.getElementById('noPointSelected').style.display = 'block';
                     updateWaypointsList();
                     addLog(data.message, 'success');
+                    if (data.map_mismatch) {
+                        addLog(`⚠️ ${data.map_mismatch}，执行前请确认或切换地图`, 'warning');
+                        alert(`⚠️ ${data.map_mismatch}\n\n执行时如果地图不一致，系统会再次要求确认。`);
+                    }
                 } else {
                     addLog(`加载失败: ${data.message}`, 'error');
                 }
@@ -3886,36 +3747,121 @@
             }
         }
 
+        // 更新路径执行相关按钮状态
+        function setPathExecutionState(running, state) {
+            const executeBtn = document.getElementById('executePathBtn');
+            const stopBtn = document.getElementById('stopPathBtn');
+            const pauseBtn = document.getElementById('pausePathBtn');
+            const resumeBtn = document.getElementById('resumePathBtn');
+            const skipBtn = document.getElementById('skipPathBtn');
+            if (executeBtn) executeBtn.disabled = running;
+            if (stopBtn) {
+                stopBtn.disabled = !running;
+                stopBtn.textContent = running ? '⏹️ 停止执行中...' : '⏹️ 停止执行';
+                stopBtn.style.background = running ? '#ff6b6b' : '';
+            }
+            const paused = state === 'paused' || state === 'paused_localization';
+            if (pauseBtn) pauseBtn.disabled = !running || paused;
+            if (resumeBtn) resumeBtn.disabled = !running || !paused;
+            if (skipBtn) skipBtn.disabled = !running || paused;
+            const progressBox = document.getElementById('tourProgressBox');
+            if (progressBox) progressBox.style.display = running ? 'block' : 'none';
+        }
+
+        function tourStateLabel(state) {
+            const labels = {
+                waiting: '等待导览', starting: '正在启动', traveling: '前往站点',
+                turning: '原地转向', acting: '讲解/动作', waiting_interval: '圈间等待',
+                paused: '已暂停', paused_localization: '定位异常暂停', recovering: '受阻重试',
+                stopped: '已停止', done: '已完成', error: '异常'
+            };
+            return labels[state] || state || '导览';
+        }
+
+        function updateTourProgress(status) {
+            if (!status) return;
+            const box = document.getElementById('tourProgressBox');
+            const stateText = document.getElementById('tourStateText');
+            const bar = document.getElementById('tourProgressBar');
+            const detail = document.getElementById('tourDetailText');
+            if (!box || !stateText || !bar || !detail) return;
+            box.style.display = 'block';
+            const total = status.total || currentWaypoints.length || 0;
+            let pct = 0;
+            if (total > 0 && status.idx !== null && status.idx !== undefined) {
+                pct = Math.min(100, Math.max(0, ((status.idx + (status.state === 'acting' ? 1 : 0)) / total) * 100));
+            }
+            if (status.state === 'done') pct = 100;
+            bar.style.width = `${pct}%`;
+            let label = tourStateLabel(status.state);
+            if (status.dry_run) label += '（模拟）';
+            if (status.loop !== undefined && status.repeat_count) {
+                label += ` · 第 ${status.loop + 1}/${status.repeat_count === 0 ? '∞' : status.repeat_count} 圈`;
+            }
+            stateText.textContent = label;
+            let text = status.message || '';
+            if (status.distance !== null && status.distance !== undefined) {
+                text += ` · 距目标 ${status.distance.toFixed(2)}m`;
+            }
+            if (status.total) text += ` · ${(status.idx || 0) + 1}/${status.total} 站`;
+            if (status.alert) text += ` · ⚠️ ${status.alert}`;
+            detail.textContent = text;
+        }
+
         // 执行已保存的路径
         async function executeSavedPath() {
             if (!selectedSavedPath) {
                 alert('请先从列表中选择一个要执行的路径！');
                 return;
             }
-            
-            if (!confirm(`确定要执行路径 "${selectedSavedPath}" 吗？\n机器人将按照预设路径进行展览巡逻。`)) return;
-            
-            try {
-                const response = await fetch('/api/exhibition/run_saved_path', {
+            const repeatCount = parseInt(document.getElementById('repeatCountInput').value || '1');
+            const repeatInterval = parseFloat(document.getElementById('repeatIntervalInput').value || '10');
+            const maxSpeed = parseFloat(document.getElementById('maxSpeedInput').value || '0.5');
+            const dryRun = document.getElementById('dryRunCheckbox').checked;
+            const countLabel = repeatCount === 0 ? '无限循环' : `${repeatCount} 次`;
+            const tip = dryRun ? '\n\n⚠️ 当前为模拟执行：不会移动机器人。' : '';
+            if (!confirm(`确定要执行路径 "${selectedSavedPath}" 吗？\n执行 ${countLabel}，圈间隔 ${repeatInterval}s，限速 ${maxSpeed}m/s。${tip}`)) return;
+
+            async function sendRun(force) {
+                return fetch('/api/exhibition/run_saved_path', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
+                    body: JSON.stringify({
                         filename: selectedSavedPath,
-                        network_interface: 'eth0'
+                        network_interface: 'eth0',
+                        repeat_count: repeatCount,
+                        repeat_interval: repeatInterval,
+                        max_speed: maxSpeed,
+                        dry_run: dryRun,
+                        force: force
                     })
                 });
-                
-                const data = await response.json();
-                
+            }
+
+            try {
+                let response = await sendRun(false);
+                let data = await response.json();
+                if (!data.success && data.map_mismatch) {
+                    if (!confirm(`⚠️ ${data.message}\n\n仍要强制执行吗？`)) {
+                        addLog('已取消执行（地图不匹配）', 'warning');
+                        return;
+                    }
+                    response = await sendRun(true);
+                    data = await response.json();
+                }
                 if (data.success) {
                     addLog(data.message, 'success');
-                    
-                    document.getElementById('executePathBtn').disabled = true;
-                    document.getElementById('stopPathBtn').disabled = false;
-                    document.getElementById('stopPathBtn').textContent = '⏹️ 中断执行中...';
-                    document.getElementById('stopPathBtn').style.background = '#ff6b6b';
-                    
+                    setPathExecutionState(true, data.state || 'starting');
                     updateExhibitionStatus(true);
+                    updateTourProgress({
+                        state: data.state || 'starting',
+                        idx: 0,
+                        total: currentWaypoints.length,
+                        message: data.message,
+                        repeat_count: data.repeat_count,
+                        loop: 0,
+                        dry_run: data.dry_run
+                    });
                 } else {
                     addLog(`执行失败: ${data.message}`, 'error');
                 }
@@ -3924,101 +3870,144 @@
             }
         }
 
-        // 中断/停止正在执行的路径
-        async function stopRunningPath() {
-            const stopBtn = document.getElementById('stopPathBtn');
-            
-            if (!confirm('⚠️ 确定要中断/停止当前正在执行的展览路径吗？\n\n机器人将立即停止导航和动作执行。')) return;
-            
+        // 暂停 / 继续 / 跳过讲解
+        async function pauseRunningPath() {
             try {
-                stopBtn.disabled = true;
-                stopBtn.textContent = '⏳ 正在中断...';
-                
-                const response = await fetch('/api/exhibition/stop_running_path', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-                
+                const response = await fetch('/api/exhibition/pause_running_path', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
                 const data = await response.json();
-                
+                addLog(data.message, data.success ? 'info' : 'error');
                 if (data.success) {
-                    addLog(data.message, 'warning');
-                    
-                    stopBtn.disabled = true;
-                    stopBtn.textContent = '⏹️ 中断执行';
-                    stopBtn.style.background = '';
-                    
-                    document.getElementById('executePathBtn').disabled = false;
-                    
-                    updateExhibitionStatus(false);
-                } else {
-                    addLog(`中断失败: ${data.message}`, 'error');
-                    
-                    stopBtn.disabled = false;
-                    stopBtn.textContent = '⏹️ 中断执行';
+                    // 立即反馈：讲解阶段也马上可点“继续”，不等执行器下一拍状态。
+                    setPathExecutionState(true, 'paused');
+                    const st = document.getElementById('tourStateText');
+                    if (st) st.textContent = '已暂停';
                 }
             } catch (error) {
-                addLog(`中断路径异常: ${error.message}`, 'error');
-                
-                stopBtn.disabled = false;
-                stopBtn.textContent = '⏹️ 中断执行';
+                addLog(`暂停失败: ${error.message}`, 'error');
             }
         }
 
+        async function resumeRunningPath() {
+            try {
+                const response = await fetch('/api/exhibition/resume_running_path', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+                const data = await response.json();
+                addLog(data.message, data.success ? 'info' : 'error');
+            } catch (error) {
+                addLog(`继续失败: ${error.message}`, 'error');
+            }
+        }
+
+        async function skipCurrentStep() {
+            try {
+                const response = await fetch('/api/exhibition/skip_current', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+                const data = await response.json();
+                addLog(data.message, data.success ? 'info' : 'error');
+            } catch (error) {
+                addLog(`跳过失败: ${error.message}`, 'error');
+            }
+        }
+
+        // 停止正在执行的路径
+        async function stopRunningPath() {
+            const stopBtn = document.getElementById('stopPathBtn');
+            if (!confirm('⚠️ 确定要停止当前正在执行的展览路径吗？\n\n机器人将立即停止导航和动作执行，导航栈保持运行。')) return;
+            try {
+                if (stopBtn) {
+                    stopBtn.disabled = true;
+                    stopBtn.textContent = '⏳ 正在停止...';
+                }
+                const response = await fetch('/api/exhibition/stop_running_path', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+                const data = await response.json();
+                if (data.success) {
+                    addLog(data.message, 'warning');
+                    setPathExecutionState(false, 'stopped');
+                    updateExhibitionStatus(false);
+                    updateTourProgress({ state: 'stopped', message: data.message, total: currentWaypoints.length, idx: 0 });
+                } else {
+                    addLog(`停止失败: ${data.message}`, 'error');
+                    setPathExecutionState(false, 'stopped');
+                }
+            } catch (error) {
+                addLog(`停止路径异常: ${error.message}`, 'error');
+                setPathExecutionState(false, 'stopped');
+            }
+        }
+
+        function registerTourSocketEvents(s) {
+        // 每次 Socket 重连都会走 initSocket()，必须幂等绑定，否则监听器会成倍累积。
+        if (!s || s.__tourEventsBound) return;
+        s.__tourEventsBound = true;
         // WebSocket 事件监听 - 展览与巡逻相关
-        socket.on('waypoint_added', function(data) {
+        s.on('waypoint_added', function(data) {
             addLog(data.message, 'success');
         });
 
-        socket.on('waypoint_updated', function(data) {
+        s.on('waypoint_updated', function(data) {
             addLog(data.message, 'info');
         });
 
-        socket.on('waypoint_deleted', function(data) {
+        s.on('waypoint_deleted', function(data) {
             addLog(data.message, 'warning');
         });
 
-        socket.on('path_cleared', function(data) {
+        s.on('path_cleared', function(data) {
             addLog(data.message, 'warning');
         });
 
-        socket.on('path_saved', function(data) {
+        s.on('path_saved', function(data) {
             addLog(data.message, 'success');
         });
 
-        socket.on('path_loaded', function(data) {
+        s.on('path_loaded', function(data) {
             addLog(data.message, 'success');
         });
 
-        socket.on('path_deleted', function(data) {
+        s.on('path_deleted', function(data) {
             addLog(data.message, 'warning');
         });
 
         // 展览路径执行状态变化（自动更新按钮状态）
-        socket.on('exhibition_status', function(data) {
-            const executeBtn = document.getElementById('executePathBtn');
-            const stopBtn = document.getElementById('stopPathBtn');
-            
-            if (data.status === 'started') {
-                if (executeBtn) executeBtn.disabled = true;
-                if (stopBtn) {
-                    stopBtn.disabled = false;
-                    stopBtn.textContent = '⏹️ 中断执行';
-                    stopBtn.style.background = '#ff6b6b';
-                }
-                
+        s.on('exhibition_status', function(data) {
+            const status = data.status;
+            if (status === 'started') {
+                setPathExecutionState(true, data.state || 'traveling');
+                updateExhibitionStatus(true);
                 addLog(`🎬 ${data.message}`, 'success');
-            } else if (data.status === 'stopped') {
-                if (executeBtn) executeBtn.disabled = false;
-                if (stopBtn) {
-                    stopBtn.disabled = true;
-                    stopBtn.textContent = '⏹️ 中断执行';
-                    stopBtn.style.background = '';
-                }
-                
-                addLog(`${data.message}`, data.user_initiated ? 'warning' : 'info');
+            } else if (status === 'paused' || status === 'resumed' || status === 'skipped') {
+                setPathExecutionState(true, status === 'paused' ? 'paused' : 'traveling');
+                addLog(`${data.message}`, 'info');
+            } else if (status === 'stopped' || status === 'completed' || status === 'error') {
+                setPathExecutionState(false, status === 'completed' ? 'done' : status);
+                updateExhibitionStatus(false);
+                updateTourProgress({
+                    state: status === 'completed' ? 'done' : status,
+                    message: data.message || '',
+                    total: currentWaypoints.length,
+                    idx: currentWaypoints.length
+                });
+                addLog(`${data.message}`, status === 'error' ? 'error' : (status === 'completed' ? 'success' : 'warning'));
             }
         });
+
+        s.on('exhibition_progress', function(data) {
+            updateTourProgress(data);
+            if (data.state) {
+                const activeStates = ['traveling', 'turning', 'acting', 'waiting_interval', 'recovering', 'paused', 'paused_localization'];
+                if (activeStates.includes(data.state)) {
+                    setPathExecutionState(true, data.state);
+                }
+            }
+        });
+
+        s.on('nav_health', function(data) {
+            if (!data.scan_ok) {
+                addLog(`⚠️ ${data.message}`, 'warning');
+            } else {
+                addLog('✅ 避障数据源 /scan 正常', 'success');
+            }
+        });
+
+        }
 
         // ============ 虚拟遥控器模块 ============
 

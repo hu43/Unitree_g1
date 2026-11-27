@@ -1,0 +1,30 @@
+<launch>
+    <!--
+      Convert the FAST-LIO body point cloud (/base_link_cloud) into a 360-degree
+      2D LaserScan for costmap_2d obstacle layer and TEB local planner.
+
+      Height band is relative to base_link. The floor is roughly -0.65 m below
+      base_link on G1; adjust min_height/max_height on site if the scan picks
+      up the floor or misses low obstacles.
+    -->
+    <node pkg="pointcloud_to_laserscan" type="pointcloud_to_laserscan_node"
+          name="livox_to_scan" output="screen">
+        <remap from="cloud_in" to="/base_link_cloud" />
+        <remap from="scan" to="/scan" />
+
+        <param name="target_frame" value="base_link" />
+        <param name="transform_tolerance" value="0.02" />
+        <param name="min_height" value="-0.65" />
+        <param name="max_height" value="0.60" />
+
+        <param name="angle_min" value="-3.1415926" />
+        <param name="angle_max" value="3.1415926" />
+        <param name="angle_increment" value="0.0087266" />
+        <param name="scan_time" value="0.1" />
+        <param name="range_min" value="0.25" />
+        <param name="range_max" value="6.0" />
+        <param name="use_inf" value="true" />
+        <param name="inf_epsilon" value="1.0" />
+        <param name="concurrency_level" value="1" />
+    </node>
+</launch>
